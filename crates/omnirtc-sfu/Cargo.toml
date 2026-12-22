@@ -1,0 +1,16 @@
+[package]
+name = "omnirtc-sfu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OmniRTC media server built on str0m"
+
+[lints]
+workspace = true
+
+[dependencies]
+omnirtc-core.workspace = true
+str0m.workspace = true
+
+[dev-dependencies]
+omnirtc-sim.workspace = true

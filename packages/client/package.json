@@ -1,0 +1,10 @@
+{
+  "name": "omnirtc",
+  "version": "0.1.0",
+  "description": "Browser client for OmniRTC",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./src/index.js",
+  "files": ["src"],
+  "scripts": { "test": "node --test" }
+}

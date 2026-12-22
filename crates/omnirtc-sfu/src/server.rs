@@ -1,0 +1,338 @@
+//! Sockets and time for [`Room`]s: one UDP port shared by every peer, optional passive ICE-TCP
+//! (RFC 4571 framing), and a short tick that releases paced packets.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use omnirtc_core::path::parse_binding_request;
+use str0m::net::Protocol;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{RwLock, mpsc};
+
+use crate::room::{Out, Room};
+use crate::{Error, Event, PeerMetrics, Permissions, Result};
+
+/// How often paced packets and timers are looked at.
+const TICK: Duration = Duration::from_millis(5);
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The address clients are told to reach.
+    pub public_ip: IpAddr,
+    pub udp_bind: SocketAddr,
+    pub tcp_bind: Option<SocketAddr>,
+}
+
+pub struct Server {
+    public_ip: IpAddr,
+    pub bound_udp_addr: SocketAddr,
+    pub bound_tcp_addr: Option<SocketAddr>,
+    udp: Arc<UdpSocket>,
+    rooms: DashMap<String, Arc<RwLock<Room>>>,
+    /// Our username fragment -> (room, peer), for connectivity checks from any address.
+    ufrags: DashMap<String, (String, String)>,
+    addresses: DashMap<SocketAddr, (String, String)>,
+    tcp_sinks: DashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
+    events: mpsc::UnboundedSender<(String, Event)>,
+}
+
+impl Server {
+    /// Bind and start serving. Events arrive on the receiver as `(room, event)`.
+    pub async fn start(config: Config) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<(String, Event)>)> {
+        let bind = |e: std::io::Error| Error::Config(format!("failed to bind media port: {e}"));
+        let udp = Arc::new(UdpSocket::bind(config.udp_bind).await.map_err(bind)?);
+        let bound_udp_addr = udp.local_addr().map_err(bind)?;
+        let listener = match config.tcp_bind {
+            Some(addr) => Some(TcpListener::bind(addr).await.map_err(bind)?),
+            None => None,
+        };
+        let bound_tcp_addr = listener.as_ref().and_then(|l| l.local_addr().ok());
+        let (events, receiver) = mpsc::unbounded_channel();
+        let server = Arc::new(Server {
+            public_ip: config.public_ip,
+            bound_udp_addr,
+            bound_tcp_addr,
+            udp: udp.clone(),
+            rooms: DashMap::new(),
+            ufrags: DashMap::new(),
+            addresses: DashMap::new(),
+            tcp_sinks: DashMap::new(),
+            events,
+        });
+
+        let this = server.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                match udp.recv_from(&mut buf).await {
+                    Ok((n, from)) => this.dispatch(Protocol::Udp, from, this.bound_udp_addr, &buf[..n]).await,
+                    Err(error) => tracing::warn!(%error, "media UDP receive failed"),
+                }
+            }
+        });
+
+        if let (Some(listener), Some(local)) = (listener, bound_tcp_addr) {
+            let this = server.clone();
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, from)) => {
+                            let _ = stream.set_nodelay(true);
+                            tokio::spawn(this.clone().serve_tcp(stream, from, local));
+                        }
+                        Err(error) => tracing::warn!(%error, "media TCP accept failed"),
+                    }
+                }
+            });
+        }
+
+        let this = server.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(TICK);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let rooms: Vec<_> = this.rooms.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+                for (key, room) in rooms {
+                    this.run(&key, &room, |room, out| {
+                        room.tick(Instant::now(), out);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or_else(|error| tracing::warn!(%error, "media room tick failed"));
+                }
+            }
+        });
+
+        tracing::info!(udp = %bound_udp_addr, tcp = ?bound_tcp_addr, "media transport listening");
+        Ok((server, receiver))
+    }
+
+    /// Change a room and send what that produced. A panic costs that room, not the others.
+    async fn run<T>(
+        &self,
+        key: &str,
+        room: &RwLock<Room>,
+        change: impl FnOnce(&mut Room, &mut Out) -> Result<T>,
+    ) -> Result<T> {
+        let mut out = Out::default();
+        let result = {
+            let mut guard = room.write().await;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| change(&mut guard, &mut out)))
+        };
+        let Ok(result) = result else {
+            tracing::error!("isolated panic in a media room; removing it");
+            self.remove_room(key);
+            return Err(Error::Media("media room failed".into()));
+        };
+        for datagram in out.datagrams {
+            match datagram.protocol {
+                Protocol::Udp => {
+                    let _ = self.udp.send_to(&datagram.payload, datagram.destination).await;
+                }
+                Protocol::Tcp => {
+                    if let Some(sink) = self.tcp_sinks.get(&datagram.destination) {
+                        let _ = sink.try_send(datagram.payload);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for event in out.events {
+            let _ = self.events.send((key.to_string(), event));
+        }
+        result
+    }
+
+    fn room(&self, key: &str) -> Result<Arc<RwLock<Room>>> {
+        self.rooms
+            .get(key)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| Error::NotFound("media room not active".into()))
+    }
+
+    pub fn ensure_room(&self, key: &str, pause_cameras: bool) -> Arc<RwLock<Room>> {
+        self.rooms
+            .entry(key.to_string())
+            .or_insert_with(|| {
+                let udp = SocketAddr::new(self.public_ip, self.bound_udp_addr.port());
+                let tcp = self.bound_tcp_addr.map(|t| SocketAddr::new(self.public_ip, t.port()));
+                Arc::new(RwLock::new(Room::new(udp, tcp, pause_cameras)))
+            })
+            .value()
+            .clone()
+    }
+
+    pub fn has_room(&self, key: &str) -> bool {
+        self.rooms.contains_key(key)
+    }
+
+    pub fn remove_room(&self, key: &str) {
+        self.rooms.remove(key);
+        self.ufrags.retain(|_, (room, _)| room != key);
+        self.addresses.retain(|_, (room, _)| room != key);
+    }
+
+    fn forget(&self, key: &str, peer: &str) {
+        self.ufrags.retain(|_, (r, p)| !(r == key && p == peer));
+        self.addresses.retain(|_, (r, p)| !(r == key && p == peer));
+    }
+
+    /// Add a peer, replacing any earlier connection of the same id.
+    pub async fn join_peer(
+        &self,
+        key: &str,
+        peer: &str,
+        permissions: Permissions,
+        spotlight: bool,
+        pause_cameras: bool,
+    ) -> Result<()> {
+        let room = self.ensure_room(key, pause_cameras);
+        let mut room = room.write().await;
+        self.forget(key, peer);
+        let ufrag = room.add_peer(peer, permissions, spotlight, Instant::now())?;
+        self.ufrags.insert(ufrag, (key.to_string(), peer.to_string()));
+        Ok(())
+    }
+
+    pub async fn leave_peer(&self, key: &str, peer: &str) {
+        if let Ok(room) = self.room(key) {
+            room.write().await.remove_peer(peer);
+            self.forget(key, peer);
+        }
+    }
+
+    pub async fn has_peer(&self, key: &str, peer: &str) -> bool {
+        match self.room(key) {
+            Ok(room) => room.read().await.has_peer(peer),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn peer_metrics(&self, key: &str, peer: &str) -> Option<PeerMetrics> {
+        self.room(key).ok()?.read().await.metrics(peer)
+    }
+
+    /// `(room, peer, measurements)` for everyone.
+    pub async fn all_metrics(&self) -> Vec<(String, String, PeerMetrics)> {
+        let rooms: Vec<_> = self.rooms.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+        let mut out = Vec::new();
+        for (key, room) in rooms {
+            out.extend(room.read().await.all_metrics().map(|(peer, m)| (key.clone(), peer.clone(), m)));
+        }
+        out
+    }
+
+    pub async fn set_spotlight(&self, key: &str, peer: &str, spotlight: bool) {
+        if let Ok(room) = self.room(key) {
+            room.write().await.set_spotlight(peer, spotlight);
+        }
+    }
+
+    pub async fn set_permissions(&self, key: &str, peer: &str, permissions: Permissions) {
+        if let Ok(room) = self.room(key) {
+            room.write().await.set_permissions(peer, permissions);
+        }
+    }
+
+    pub async fn accept_offer(&self, key: &str, peer: &str, sdp: &str) -> Result<String> {
+        let room = self.room(key)?;
+        self.run(key, &room, |room, out| {
+            let answer = room.accept_offer(peer, sdp)?;
+            room.drive(vec![peer.to_string()], Instant::now(), out);
+            Ok(answer)
+        })
+        .await
+    }
+
+    pub async fn accept_answer(&self, key: &str, peer: &str, sdp: &str) -> Result<()> {
+        let room = self.room(key)?;
+        self.run(key, &room, |room, out| {
+            room.accept_answer(peer, sdp, Instant::now())?;
+            room.drive(vec![peer.to_string()], Instant::now(), out);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn add_ice_candidate(&self, key: &str, peer: &str, candidate: &str) -> Result<()> {
+        let room = self.room(key)?;
+        self.run(key, &room, |room, out| {
+            room.add_ice_candidate(peer, candidate)?;
+            room.drive(vec![peer.to_string()], Instant::now(), out);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn subscribe(&self, key: &str, peer: &str) -> Result<()> {
+        let room = self.room(key)?;
+        self.run(key, &room, |room, out| {
+            room.subscribe(peer)?;
+            room.drive(vec![peer.to_string()], Instant::now(), out);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Keep a peer's media across a new signalling connection. `false` if there is none to keep.
+    pub async fn resume(&self, key: &str, peer: &str) -> bool {
+        let Ok(room) = self.room(key) else { return false };
+        self.run(key, &room, |room, out| {
+            Ok(room.resume(peer).map(|offer| out.events.extend(offer)).is_some())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn serve_tcp(self: Arc<Self>, stream: TcpStream, from: SocketAddr, local: SocketAddr) {
+        let (mut reader, mut writer) = stream.into_split();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
+        self.tcp_sinks.insert(from, tx);
+        let writing = tokio::spawn(async move {
+            while let Some(packet) = rx.recv().await {
+                let Ok(len) = u16::try_from(packet.len()) else { continue };
+                if writer.write_all(&len.to_be_bytes()).await.is_err() || writer.write_all(&packet).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut len = [0u8; 2];
+        while reader.read_exact(&mut len).await.is_ok() {
+            let mut frame = vec![0u8; usize::from(u16::from_be_bytes(len))];
+            if reader.read_exact(&mut frame).await.is_err() {
+                break;
+            }
+            self.dispatch(Protocol::Tcp, from, local, &frame).await;
+        }
+        self.tcp_sinks.remove(&from);
+        writing.abort();
+    }
+
+    async fn dispatch(&self, protocol: Protocol, from: SocketAddr, local: SocketAddr, data: &[u8]) {
+        // A check names its peer, wherever it comes from; other packets are known by address.
+        let target = match parse_binding_request(data) {
+            Some(check) => self.ufrags.get(check.local_ufrag).map(|e| e.value().clone()),
+            None => self.addresses.get(&from).map(|e| e.value().clone()),
+        };
+        let Some((key, peer)) = target else { return };
+        let Ok(room) = self.room(&key) else { return };
+        let destination = SocketAddr::new(self.public_ip, local.port());
+        let result = self
+            .run(&key, &room, |room, out| {
+                room.receive(&peer, protocol, from, destination, data, Instant::now(), out)
+            })
+            .await;
+        match result {
+            Ok(true) => {
+                self.addresses.insert(from, (key, peer));
+            }
+            Ok(false) => {}
+            // No ids or addresses in logs.
+            Err(error) => tracing::warn!(%error, "media packet was rejected"),
+        }
+    }
+}

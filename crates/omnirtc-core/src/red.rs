@@ -1,0 +1,172 @@
+//! Redundant audio payloads (RFC 2198): each packet can carry copies of earlier Opus frames, so a lost
+//! packet is rebuilt from a later one without asking again.
+
+use std::collections::VecDeque;
+
+/// Frames remembered per publisher: enough to reach back over a 240 ms gap.
+const HISTORY: usize = 32;
+const MAX_BLOCK: usize = 1023;
+const MAX_TS_OFFSET: u32 = 16_383;
+/// Timestamp step of a 20 ms Opus frame, used to number the copies in a received payload.
+const FRAME_TICKS: u32 = 960;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub seq: u64,
+    pub timestamp: u32,
+    pub data: Vec<u8>,
+}
+
+/// The primary frame and the earlier ones carried with it, oldest first.
+pub fn parse(payload: &[u8], seq: u64, timestamp: u32) -> Option<Vec<Frame>> {
+    let mut headers = Vec::new();
+    let mut at = 0;
+    loop {
+        let first = *payload.get(at)?;
+        if first & 0x80 == 0 {
+            at += 1;
+            break;
+        }
+        let rest = payload.get(at + 1..at + 4)?;
+        let offset = (u32::from(rest[0]) << 6) | (u32::from(rest[1]) >> 2);
+        let len = (usize::from(rest[1] & 0x03) << 8) | usize::from(rest[2]);
+        headers.push((offset, len));
+        at += 4;
+    }
+    let count = headers.len() as u64;
+    let mut frames = Vec::with_capacity(headers.len() + 1);
+    for (index, (offset, len)) in headers.into_iter().enumerate() {
+        let data = payload.get(at..at + len)?.to_vec();
+        at += len;
+        frames.push(Frame {
+            // Copies are usually the frames just before; a distant one shows in its timestamp.
+            seq: seq.saturating_sub((count - index as u64).max(u64::from(offset / FRAME_TICKS))),
+            timestamp: timestamp.wrapping_sub(offset),
+            data,
+        });
+    }
+    frames.push(Frame { seq, timestamp, data: payload.get(at..)?.to_vec() });
+    Some(frames)
+}
+
+/// `primary` plus the copies of the frames `back` numbers before it, taken from `history`.
+pub fn build(primary_pt: u8, primary: &Frame, history: &History, back: &[u64]) -> Vec<u8> {
+    let mut copies: Vec<&Frame> = back
+        .iter()
+        .filter_map(|distance| history.get(primary.seq.checked_sub(*distance)?))
+        .filter(|frame| {
+            let offset = primary.timestamp.wrapping_sub(frame.timestamp);
+            offset <= MAX_TS_OFFSET && offset > 0 && !frame.data.is_empty() && frame.data.len() <= MAX_BLOCK
+        })
+        .collect();
+    copies.sort_by_key(|frame| frame.seq);
+    let mut out = Vec::with_capacity(1 + primary.data.len() + copies.iter().map(|f| f.data.len() + 4).sum::<usize>());
+    for frame in &copies {
+        let offset = primary.timestamp.wrapping_sub(frame.timestamp);
+        let len = frame.data.len();
+        out.push(0x80 | primary_pt);
+        out.push((offset >> 6) as u8);
+        out.push(((offset << 2) as u8) | (len >> 8) as u8);
+        out.push(len as u8);
+    }
+    out.push(primary_pt);
+    for frame in &copies {
+        out.extend_from_slice(&frame.data);
+    }
+    out.extend_from_slice(&primary.data);
+    out
+}
+
+#[derive(Debug, Default)]
+pub struct History {
+    frames: VecDeque<Frame>,
+}
+
+impl History {
+    pub fn get(&self, seq: u64) -> Option<&Frame> {
+        self.frames.iter().rev().find(|frame| frame.seq == seq)
+    }
+
+    /// Store a frame; `false` if it was already here or is too old to matter.
+    pub fn insert(&mut self, frame: Frame) -> bool {
+        let newest = self.frames.iter().map(|f| f.seq).max().unwrap_or(0);
+        let repeated = self.frames.iter().any(|f| f.seq == frame.seq || f.timestamp == frame.timestamp);
+        if repeated || frame.seq + (HISTORY as u64) <= newest {
+            return false;
+        }
+        self.frames.push_back(frame);
+        if self.frames.len() > HISTORY {
+            self.frames.pop_front();
+        }
+        true
+    }
+}
+
+/// Which earlier frames to repeat for one listener. Loss is met with copies; a link that is
+/// short of room gets fewer, because copies would only make that worse.
+pub fn copies_for(loss: f32, burst: usize, congested: bool) -> &'static [u64] {
+    if congested {
+        return if loss > 0.05 { &[1] } else { &[] };
+    }
+    // Long runs of loss take the neighbouring copies with them; one distant copy survives.
+    match (loss, burst >= 4) {
+        (l, true) if l > 0.02 => &[1, 2, 3, 12],
+        (l, _) if l > 0.15 => &[1, 2, 3, 4],
+        (l, _) if l > 0.06 => &[1, 2, 3],
+        (l, _) if l > 0.02 => &[1, 2],
+        (l, _) if l > 0.005 => &[1],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnirtc_sim::{Link, LinkConfig};
+
+    fn frame(seq: u64) -> Frame {
+        Frame { seq, timestamp: (seq * 960) as u32, data: vec![seq as u8; 80] }
+    }
+
+    #[test]
+    fn round_trips() {
+        let mut history = History::default();
+        for seq in 100..113 {
+            history.insert(frame(seq));
+        }
+        let payload = build(111, &frame(113), &history, &[1, 2]);
+        let frames = parse(&payload, 113, 113 * 960).unwrap();
+        assert_eq!(frames, vec![frame(111), frame(112), frame(113)]);
+        assert_eq!(parse(&build(111, &frame(113), &history, &[]), 113, 0).unwrap().len(), 1);
+    }
+
+    /// Share of frames that never reach the listener through a lossy link.
+    fn missing(config: LinkConfig, seed: u64, back: &[u64]) -> f64 {
+        let mut link = Link::new(config, seed);
+        let mut history = History::default();
+        let mut got = std::collections::HashSet::new();
+        let total = 6_000u64;
+        for seq in 1..=total {
+            history.insert(frame(seq));
+            let payload = build(111, &frame(seq), &history, back);
+            if link.send(seq * 20_000, payload.len()).is_some() {
+                got.extend(parse(&payload, seq, (seq * 960) as u32).unwrap().iter().map(|f| f.seq));
+            }
+        }
+        1.0 - got.len() as f64 / total as f64
+    }
+
+    #[test]
+    fn copies_repair_random_and_burst_loss() {
+        for (loss, limit) in [(0.1, 0.002), (0.2, 0.003), (0.3, 0.012)] {
+            let link = LinkConfig { loss, ..LinkConfig::default() };
+            let residual = missing(link, 3, copies_for(loss as f32, 1, false));
+            assert!(residual < limit, "loss {loss}: {residual}");
+        }
+        // 200 ms bursts, about 6% of the time.
+        let link = LinkConfig { burst_chance: 0.006, burst_us: 200_000, ..LinkConfig::default() };
+        let plain = missing(link.clone(), 5, &[]);
+        let protected = missing(link, 5, copies_for(0.06, 10, false));
+        assert!(protected < plain / 4.0, "{protected} vs {plain}");
+    }
+}

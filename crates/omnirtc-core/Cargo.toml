@@ -9,3 +9,6 @@ description = "OmniRTC transport decisions: bandwidth, priority, pacing, repair 
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+omnirtc-sim.workspace = true

@@ -1,0 +1,261 @@
+//! How much one receiver's downlink can carry, from per-packet feedback.
+//!
+//! A full link shows as delay: packets wait in the queue at the bottleneck. Radio loss does
+//! not. So delay lowers the estimate and loss on its own does not: a phone losing 20% on a
+//! fast link must keep its video, protected, not have it starved.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const HISTORY: usize = 4_096;
+const START_BPS: f64 = 800_000.0;
+const MIN_BPS: f64 = 80_000.0;
+const MAX_BPS: f64 = 8_000_000.0;
+/// Standing queue that means we send more than the link carries.
+const QUEUE_HIGH_MS: f64 = 60.0;
+const QUEUE_LOW_MS: f64 = 30.0;
+/// The lowest one-way delay seen in this long is the delay of an empty queue.
+const BASE_WINDOW: Duration = Duration::from_secs(10);
+const RATE_WINDOW_US: i64 = 600_000;
+
+#[derive(Clone, Copy)]
+struct Sent {
+    seq: u16,
+    bytes: usize,
+    at_us: i64,
+}
+
+pub struct BandwidthController {
+    epoch: Instant,
+    sent: Vec<Option<Sent>>,
+    estimate: f64,
+    /// (arrival on the receiver's clock, bytes) of recently delivered packets.
+    delivered: VecDeque<(i64, usize)>,
+    /// (when, lost) per reported packet.
+    reports: VecDeque<(Instant, bool)>,
+    base: [f64; 2],
+    base_turned: Instant,
+    queue_ms: f64,
+    last_cut: Option<Instant>,
+    last_update: Option<Instant>,
+    /// What the link delivered when it was last overfilled.
+    ceiling: Option<f64>,
+}
+
+impl BandwidthController {
+    pub fn new(now: Instant) -> Self {
+        BandwidthController {
+            epoch: now,
+            sent: vec![None; HISTORY],
+            estimate: START_BPS,
+            delivered: VecDeque::new(),
+            reports: VecDeque::new(),
+            base: [f64::MAX; 2],
+            base_turned: now,
+            queue_ms: 0.0,
+            last_cut: None,
+            last_update: None,
+            ceiling: None,
+        }
+    }
+
+    fn micros(&self, at: Instant) -> i64 {
+        at.saturating_duration_since(self.epoch).as_micros() as i64
+    }
+
+    pub fn on_sent(&mut self, seq: u16, bytes: usize, now: Instant) {
+        let at_us = self.micros(now);
+        self.sent[usize::from(seq) % HISTORY] = Some(Sent { seq, bytes, at_us });
+    }
+
+    /// `results` are `(sequence, arrival in µs on the receiver's clock, or lost)`.
+    pub fn on_feedback(&mut self, results: impl IntoIterator<Item = (u16, Option<i64>)>, now: Instant) {
+        if now.duration_since(self.base_turned) > BASE_WINDOW / 2 {
+            self.base = [self.base[1], f64::MAX];
+            self.base_turned = now;
+        }
+        // The fastest packet of a report waited behind the standing queue only, not behind
+        // jitter, so it is the one that tells whether a queue is standing.
+        let mut fastest = f64::MAX;
+        for (seq, arrival) in results {
+            let Some(sent) = self.sent[usize::from(seq) % HISTORY].filter(|s| s.seq == seq) else {
+                continue;
+            };
+            self.sent[usize::from(seq) % HISTORY] = None;
+            self.reports.push_back((now, arrival.is_none()));
+            let Some(arrival) = arrival else { continue };
+            let delay = (arrival - sent.at_us) as f64 / 1_000.0;
+            self.base[1] = self.base[1].min(delay);
+            fastest = fastest.min(delay);
+            self.delivered.push_back((arrival, sent.bytes));
+        }
+        while self.reports.front().is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(3)) {
+            self.reports.pop_front();
+        }
+        if let Some(&(latest, _)) = self.delivered.back() {
+            while self.delivered.front().is_some_and(|(at, _)| latest - at > RATE_WINDOW_US) {
+                self.delivered.pop_front();
+            }
+        }
+        if fastest < f64::MAX {
+            let queued = (fastest - self.base[0].min(self.base[1])).max(0.0);
+            self.queue_ms = if queued > self.queue_ms { 0.4 * self.queue_ms + 0.6 * queued } else { queued };
+        }
+        self.update(now);
+    }
+
+    fn update(&mut self, now: Instant) {
+        let elapsed = self.last_update.map_or(0.1, |then| now.duration_since(then).as_secs_f64().min(0.5));
+        self.last_update = Some(now);
+        let delivered = self.delivered_bps();
+        let since_cut = self.last_cut.map(|at| now.duration_since(at));
+        let loss = self.loss();
+        let full = self.queue_ms > QUEUE_HIGH_MS || (self.queue_ms > QUEUE_LOW_MS && loss > 0.1);
+        if full {
+            // One cut per queue: give it time to drain before judging again.
+            if since_cut.is_none_or(|since| since > Duration::from_millis(700))
+                && let Some(delivered) = delivered
+            {
+                self.ceiling = Some(delivered);
+                self.estimate = (delivered * 0.85).min(self.estimate * 0.9).max(MIN_BPS);
+                self.last_cut = Some(now);
+            }
+            return;
+        }
+        if self.queue_ms > QUEUE_LOW_MS || since_cut.is_some_and(|since| since < Duration::from_secs(1)) {
+            return;
+        }
+        let per_second: f64 = match self.ceiling {
+            None => 1.8,
+            // Creep near the rate that overfilled the link last time.
+            Some(ceiling) if self.estimate > ceiling * 0.85 => 1.04,
+            Some(_) => 1.2,
+        };
+        // Do not believe in more than was ever tried: allow headroom over what arrives.
+        let cap = delivered.map_or(self.estimate, |d| (d * 2.0 + 500_000.0).max(self.estimate));
+        self.estimate = (self.estimate * per_second.powf(elapsed)).min(cap).min(MAX_BPS);
+    }
+
+    pub fn delivered_bps(&self) -> Option<f64> {
+        let (first, _) = *self.delivered.front()?;
+        let (last, _) = *self.delivered.back()?;
+        if self.delivered.len() < 8 {
+            return None;
+        }
+        let bytes: usize = self.delivered.iter().map(|(_, bytes)| bytes).sum();
+        Some(bytes as f64 * 8e6 / (last - first).max(200_000) as f64)
+    }
+
+    pub fn estimate_bps(&self) -> u64 {
+        self.estimate as u64
+    }
+
+    pub fn loss(&self) -> f32 {
+        if self.reports.len() < 10 {
+            return 0.0;
+        }
+        self.reports.iter().filter(|(_, lost)| *lost).count() as f32 / self.reports.len() as f32
+    }
+
+    /// Longest run of packets lost in a row lately.
+    pub fn longest_burst(&self) -> usize {
+        let (mut run, mut longest) = (0, 0);
+        for (_, lost) in &self.reports {
+            run = if *lost { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        longest
+    }
+
+    /// The link was found too small in the last few seconds.
+    pub fn congested(&self, now: Instant) -> bool {
+        self.last_cut.is_some_and(|at| now.duration_since(at) < Duration::from_secs(5))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnirtc_sim::{Link, LinkConfig};
+
+    /// Send `offered(estimate)` through `link` for `seconds`, with feedback every 100 ms.
+    /// Returns the estimates, one per second.
+    fn run(
+        bwe: &mut BandwidthController,
+        start: Instant,
+        from_s: u64,
+        seconds: u64,
+        link: &mut Link,
+        offered: impl Fn(f64) -> f64,
+    ) -> Vec<f64> {
+        let mut seq = (from_s * 1_000) as u16;
+        let mut waiting: Vec<(u64, u16, Option<i64>)> = Vec::new();
+        let mut next_send = from_s * 1_000_000;
+        let mut out = Vec::new();
+        for ms in from_s * 1_000..(from_s + seconds) * 1_000 {
+            let now_us = ms * 1_000;
+            while next_send <= now_us {
+                seq = seq.wrapping_add(1);
+                bwe.on_sent(seq, 1_100, start + Duration::from_micros(next_send));
+                let arrival = link.send(next_send, 1_100);
+                waiting.push((next_send, seq, arrival.map(|a| a as i64 + 5_000_000)));
+                next_send += (1_100.0 * 8e6 / offered(bwe.estimate_bps() as f64)) as u64;
+            }
+            if ms % 100 == 0 {
+                // What has arrived (or should have) comes back after the return delay.
+                let cut = now_us.saturating_sub(link.config.delay_us * 2 + 60_000);
+                let (due, rest): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(sent, ..)| *sent <= cut);
+                waiting = rest;
+                let results: Vec<_> = due.iter().map(|(_, seq, arrival)| (*seq, *arrival)).collect();
+                bwe.on_feedback(results, start + Duration::from_micros(now_us));
+            }
+            if ms % 1_000 == 999 {
+                out.push(bwe.estimate_bps() as f64);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn random_loss_does_not_collapse_the_estimate() {
+        for loss in [0.05, 0.1, 0.2, 0.3] {
+            let start = Instant::now();
+            let mut bwe = BandwidthController::new(start);
+            let mut link = Link::new(LinkConfig { loss, jitter_us: 20_000, ..LinkConfig::default() }, 9);
+            let series = run(&mut bwe, start, 0, 20, &mut link, |estimate| estimate.min(1_500_000.0) * 0.9);
+            assert!(series[5..].iter().all(|e| *e > 1_000_000.0), "loss {loss}: {series:?}");
+            assert!(!bwe.congested(start + Duration::from_secs(20)));
+            assert!((bwe.loss() - loss as f32).abs() < 0.08, "{}", bwe.loss());
+        }
+    }
+
+    #[test]
+    fn finds_a_slow_link_quickly_and_stays_near_it() {
+        for bits in [300_000u64, 1_000_000, 3_000_000] {
+            let rate = bits as f64;
+            let start = Instant::now();
+            let mut bwe = BandwidthController::new(start);
+            let mut link = Link::new(LinkConfig { rate_bps: Some(bits), ..LinkConfig::default() }, 1);
+            let series = run(&mut bwe, start, 0, 40, &mut link, |estimate| estimate * 0.95);
+            let tail = &series[10..];
+            let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+            assert!(mean > rate * 0.7 && mean < rate * 1.15, "rate {rate}: mean {mean}, {series:?}");
+            assert!(tail.iter().all(|e| *e < rate * 1.35), "rate {rate}: {series:?}");
+        }
+    }
+
+    #[test]
+    fn follows_a_link_that_shrinks_and_grows_again() {
+        let start = Instant::now();
+        let mut bwe = BandwidthController::new(start);
+        let config = LinkConfig { rate_bps: Some(3_000_000), loss: 0.02, ..LinkConfig::default() };
+        let mut link = Link::new(config, 1);
+        run(&mut bwe, start, 0, 15, &mut link, |e| e * 0.95);
+        link.config.rate_bps = Some(600_000);
+        let slow = run(&mut bwe, start, 15, 15, &mut link, |e| e * 0.95);
+        assert!(slow[3..].iter().all(|e| *e < 800_000.0), "{slow:?}");
+        link.config.rate_bps = Some(3_000_000);
+        let fast = run(&mut bwe, start, 30, 25, &mut link, |e| e * 0.95);
+        assert!(*fast.last().unwrap() > 1_500_000.0, "{fast:?}");
+    }
+}

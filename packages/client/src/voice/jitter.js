@@ -1,0 +1,122 @@
+// One speaker's jitter buffer: decides, each time the sound card wants more, what to play.
+// The delay follows how late frames really become usable (network jitter and repair alike).
+const HISTORY_MS = 8000;
+
+export class JitterBuffer {
+  constructor() {
+    this.stats = { received: 0, rebuilt: 0, played: 0, concealed: 0, late: 0 };
+    this.reset();
+  }
+
+  reset() {
+    this.frames = new Map();
+    this.samples = []; // { at, offset, rebuilt }
+    this.next = null;
+    this.frameMs = 20;
+    this.lastArrival = 0;
+    this.target = 60;
+    // For the report to the speaker.
+    this.gap = { first: null, last: null, direct: 0, longest: 0 };
+  }
+
+  push(seq, data, now, { rebuilt = false, frameMs = this.frameMs } = {}) {
+    if (now - this.lastArrival > 1500) this.reset();
+    this.lastArrival = now;
+    if (frameMs !== this.frameMs) {
+      this.frameMs = frameMs;
+      this.samples = [];
+    }
+    if (!rebuilt) this.observe(seq);
+    else this.stats.rebuilt++;
+    this.stats.received++;
+    this.samples.push({ at: now, offset: now - seq * this.frameMs, rebuilt });
+    while (this.samples.length && now - this.samples[0].at > HISTORY_MS) this.samples.shift();
+    if (this.next !== null && seq < this.next) {
+      this.stats.late++;
+      return;
+    }
+    this.frames.set(seq, data);
+  }
+
+  observe(seq) {
+    const g = this.gap;
+    // A very long hole is a muted spell or an outage, not packet loss.
+    if (g.first !== null && seq - g.last > 100) Object.assign(g, { first: null, last: null, direct: 0 });
+    if (g.first === null) g.first = seq;
+    else if (seq > g.last) g.longest = Math.max(g.longest, seq - g.last - 1);
+    g.last = Math.max(g.last ?? seq, seq);
+    g.direct++;
+  }
+
+  /** Loss before repair and longest gap since the last call, plus how much delay is queuing up. */
+  report() {
+    const g = this.gap;
+    if (g.first === null || g.last <= g.first) return null;
+    const expected = g.last - g.first + 1;
+    const direct = this.samples.filter((s) => !s.rebuilt).map((s) => s.offset);
+    const recent = direct.slice(-25).sort((a, b) => a - b);
+    const out = {
+      loss: Math.max(0, 1 - g.direct / expected),
+      burst: g.longest,
+      queueMs: recent.length ? Math.max(0, recent[recent.length >> 1] - this.baseline()) : 0,
+    };
+    this.gap = { first: g.last + 1, last: g.last, direct: 0, longest: 0 };
+    return out;
+  }
+
+  /** The fastest recent trip: what "on time" is measured from. Follows clock drift. */
+  baseline() {
+    let min = Infinity;
+    for (const s of this.samples) if (!s.rebuilt && s.offset < min) min = s.offset;
+    return min;
+  }
+
+  retarget() {
+    const base = this.baseline();
+    if (!Number.isFinite(base)) return this.target;
+    const late = this.samples.map((s) => s.offset - base).sort((a, b) => a - b);
+    const p = late[Math.min(late.length - 1, Math.floor(late.length * 0.98))];
+    const wanted = Math.min(700, Math.max(20, p) + 20);
+    // Grow at once, shrink gently: about 20 ms per second.
+    this.target = wanted > this.target ? wanted : Math.max(wanted, this.target - 0.4);
+    return this.target;
+  }
+
+  /**
+   * action: 'idle' (nobody speaking), 'play' (decode data), 'wait' (cover without moving on),
+   * 'lost' (cover and move on). `stretch` is -1 to shorten, +1 to lengthen what is played.
+   */
+  pull(now) {
+    if (now - this.lastArrival > 800 && !this.frames.size) return { action: 'idle' };
+    const base = this.baseline();
+    if (!Number.isFinite(base)) return { action: 'idle' };
+    const target = this.retarget();
+    if (this.next === null) {
+      const first = Math.min(...this.frames.keys());
+      if (now - (base + first * this.frameMs) < target) return { action: 'idle' };
+      this.next = first;
+    }
+    // How long after the fastest possible moment the next frame would be heard.
+    let delay = now - (base + this.next * this.frameMs);
+    if (delay > target + 240) {
+      const skip = Math.floor((delay - target) / this.frameMs);
+      this.next += skip;
+      delay -= skip * this.frameMs;
+      for (const k of this.frames.keys()) if (k < this.next) this.frames.delete(k);
+    }
+    this.delay = delay;
+    if (delay < target - this.frameMs) return { action: 'wait' };
+    const data = this.frames.get(this.next);
+    if (data) {
+      this.frames.delete(this.next++);
+      this.stats.played++;
+      return { action: 'play', data, stretch: delay > target + this.frameMs + 5 ? -1 : 0 };
+    }
+    // Missing. Give a repair the chance to arrive before giving the frame up.
+    if (delay < target) return { action: 'wait' };
+    if (!this.frames.size) return { action: 'wait' };
+    this.next++;
+    this.stats.concealed++;
+    return { action: 'lost' };
+  }
+}

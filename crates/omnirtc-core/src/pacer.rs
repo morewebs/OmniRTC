@@ -1,0 +1,90 @@
+//! Release video to one receiver at a steady rate instead of in frame-sized bursts that
+//! overflow the queue at the bottom of a slow link. Screen share goes before cameras.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// How much may leave at once after a quiet moment.
+const BURST: Duration = Duration::from_millis(10);
+
+struct Queued<T> {
+    at: Instant,
+    bytes: usize,
+    item: T,
+}
+
+pub struct Pacer<T> {
+    /// Index 0 is sent first.
+    queues: [VecDeque<Queued<T>>; 2],
+    budget: f64,
+    refilled: Option<Instant>,
+}
+
+impl<T> Default for Pacer<T> {
+    fn default() -> Self {
+        Pacer { queues: [VecDeque::new(), VecDeque::new()], budget: 0.0, refilled: None }
+    }
+}
+
+impl<T> Pacer<T> {
+    pub fn push(&mut self, class: usize, bytes: usize, item: T, now: Instant) {
+        self.queues[class.min(1)].push_back(Queued { at: now, bytes, item });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queues.iter().all(VecDeque::is_empty)
+    }
+
+    pub fn drain(&mut self, rate_bps: u64, now: Instant) -> Vec<T> {
+        let per_second = rate_bps as f64 / 8.0;
+        let elapsed = self.refilled.map_or(BURST, |then| now.saturating_duration_since(then));
+        self.refilled = Some(now);
+        let cap = per_second * BURST.as_secs_f64() + 1_500.0;
+        self.budget = (self.budget + per_second * elapsed.as_secs_f64()).min(cap);
+        let mut out = Vec::new();
+        for queue in &mut self.queues {
+            while self.budget > 0.0 {
+                let Some(next) = queue.pop_front() else { break };
+                self.budget -= next.bytes as f64;
+                out.push(next.item);
+            }
+        }
+        out
+    }
+
+    /// How long the oldest queued packet of a class has waited.
+    pub fn waiting(&self, class: usize, now: Instant) -> Duration {
+        self.queues[class].front().map_or(Duration::ZERO, |q| now.saturating_duration_since(q.at))
+    }
+
+    /// Throw away a class that fell too far behind, returning what was dropped.
+    pub fn clear(&mut self, class: usize) -> Vec<T> {
+        self.queues[class].drain(..).map(|q| q.item).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spreads_a_burst_at_the_given_rate_and_sends_share_first() {
+        let start = Instant::now();
+        let mut pacer = Pacer::default();
+        for i in 0..50 {
+            pacer.push(1, 1_000, i, start);
+        }
+        pacer.push(0, 1_000, 99, start);
+        let mut sent = pacer.drain(800_000, start);
+        assert_eq!(sent[0], 99);
+        assert!(sent.len() <= 3, "{}", sent.len());
+        for ms in (5..=200).step_by(5) {
+            sent.extend(pacer.drain(800_000, start + Duration::from_millis(ms)));
+        }
+        // 100 kB/s for 200 ms.
+        assert!((19..=24).contains(&sent.len()), "{}", sent.len());
+        assert!(pacer.waiting(1, start + Duration::from_millis(200)) >= Duration::from_millis(200));
+        assert_eq!(pacer.clear(1).len(), 51 - sent.len());
+        assert!(pacer.is_empty());
+    }
+}

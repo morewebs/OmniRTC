@@ -1,0 +1,1 @@
+for r in 1 2 3; do SHARDS=14 bash bench/arena/run.sh $r --conditions clean,loss20,80kbit,300kbit,300kbit-loss10,burst,newaddress; for f in out/results-r$r-*.jsonl; do [ -f "$f" ] || continue; done; done

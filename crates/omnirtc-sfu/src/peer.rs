@@ -1,31 +1,39 @@
 //! One participant's WebRTC connection: negotiation, what it publishes, and what is queued for it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use omnirtc_core::allocator::Allocator;
 use omnirtc_core::bwe::BandwidthController;
 use omnirtc_core::pacer::Pacer;
 use omnirtc_core::path::PathTracker;
-use omnirtc_core::red::History;
+use omnirtc_core::repair::{Priority, RepairBudget, Resends, Verdict};
+use omnirtc_core::video::VideoInfo;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::crypto::dtls::DtlsCert;
 use str0m::format::Codec;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt, Rid};
 use str0m::net::Protocol;
-use str0m::rtp::{ExtensionValues, SeqNo};
+use str0m::rtp::{ExtensionValues, RtpHeader, SeqNo};
 use str0m::{Candidate, IceCreds, Rtc};
 
 use crate::forward::Forward;
 use crate::meter::LayerMeter;
+use crate::protect::{self, Protection};
+use crate::voices::{Bundle, Listening, Microphone};
 use crate::{Error, Event, Result, Track, TrackKind};
 
 /// Payload type offered for redundant audio; browsers accept their own numbering back.
-const RED_PT: u8 = 63;
+pub(crate) const RED_PT: u8 = 63;
 const STATS_INTERVAL: Duration = Duration::from_secs(2);
 /// An unanswered subscription offer is sent again.
 const OFFER_RETRY: Duration = Duration::from_secs(10);
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
+/// Tracks taken from one peer. A browser uses three; without a limit one offer could add
+/// hundreds to every other person's connection.
+pub(crate) const MAX_PUBLICATIONS: usize = 16;
 
 /// Latest connection measurements of one peer. `None` means not measured yet.
 #[derive(Debug, Clone, Default)]
@@ -45,15 +53,31 @@ pub struct PeerMetrics {
     pub rtt_ms: Option<u64>,
     /// What this peer's downlink is believed to carry.
     pub downlink_estimate_bps: u64,
+    /// Repair sent to this peer since it joined: resends it asked for, and redundant voice.
+    pub resent_bytes: u64,
+    pub copy_bytes: u64,
+    pub parity_bytes: u64,
+    /// Repair refused because the cap or the link was full. Emergency repair raises the cap,
+    /// not what the link carries.
+    pub capped_bytes: u64,
+    /// Repair as a percent of the media sent to this peer over the last two seconds.
+    pub repair_percent: f32,
+    /// Emergency repair is on for this peer's room.
+    pub emergency_repair: bool,
 }
 
-/// A publication: (publisher, publisher's generation, its mid).
-pub(crate) type Publication = (String, u64, Mid);
+/// Loss up to which a gap on a reordering link is taken for a late packet first.
+const QUIET_LOSS: f32 = 0.005;
+/// A publication: (publisher, publisher's generation, its mid). Copied onto every queued packet,
+/// so the name is shared.
+pub(crate) type Publication = (Arc<str>, u64, Mid);
 
 pub(crate) struct Subscription {
     pub mid: Mid,
     pub kind: TrackKind,
     pub forward: Forward,
+    /// Audio waiting to share a packet.
+    pub bundle: Bundle,
 }
 
 struct PendingOffer {
@@ -73,7 +97,20 @@ pub(crate) struct Queued {
     pub marker: bool,
     pub ext: ExtensionValues,
     pub received_at: Instant,
+    pub priority: Priority,
     pub payload: Vec<u8>,
+    /// Parity covers it, so it is not resent the usual way (see `protect`).
+    pub covered: bool,
+}
+
+/// What a block's parity packets have in common with the frame they protect.
+pub(crate) struct Parity {
+    pub source: Publication,
+    pub mid: Mid,
+    pub pt: Pt,
+    pub timestamp: u32,
+    pub received_at: Instant,
+    pub class: usize,
 }
 
 pub(crate) struct Path {
@@ -88,36 +125,86 @@ pub(crate) struct Traffic {
     since: Option<Instant>,
 }
 
+/// A video packet as it arrived, kept briefly.
+#[derive(Clone)]
+pub(crate) struct Recent {
+    pub seq: u64,
+    pub timestamp: u32,
+    pub marker: bool,
+    pub info: VideoInfo,
+    pub payload: Vec<u8>,
+}
+
+/// Enough for one large keyframe.
+pub(crate) const RECENT: usize = 128;
+
 pub(crate) struct Peer {
     pub generation: u64,
     pub spotlight: bool,
     pub rtc: Rtc,
     remote_creds: Option<IceCreds>,
+    /// The username fragment of the first offer: which connection of this participant this is.
+    pub first_ufrag: Option<String>,
     pub offer_accepted: bool,
     pub ready: bool,
     pub connected: bool,
     /// Tracks this peer publishes.
     pub inbound: HashMap<Mid, TrackKind>,
+    /// Video mids the peer says carry its screen, possibly before they are negotiated.
+    screen_mids: HashSet<Mid>,
+    /// Those that have sent something; only these are offered to others.
+    pub screens_live: HashSet<Mid>,
+    /// Where this peer takes redundant audio.
+    pub red_mids: HashSet<Mid>,
     pub meters: HashMap<(Mid, u8), LayerMeter>,
     /// Which rid carries each layer, for keyframe requests.
     pub rids: HashMap<(Mid, u8), Option<Rid>>,
-    pub audio: HashMap<Mid, History>,
+    pub audio: HashMap<Mid, Microphone>,
+    /// How the voices of others are fitted into this peer's downlink.
+    pub listening: Listening,
+    pub recent: HashMap<(Mid, u8), VecDeque<Recent>>,
+    /// Username fragments the client has checked with.
+    pub ufrags: VecDeque<String>,
     keyframe_asked: HashMap<(Mid, u8), Instant>,
     pub blocked_notice: HashMap<TrackKind, Instant>,
     pub seen: HashSet<(TrackKind, &'static str)>,
     pub subscriptions: HashMap<Publication, Subscription>,
     pending: Option<PendingOffer>,
     cache_set: HashSet<Mid>,
+    /// Resend stream to the stream it resends.
+    resend_streams: HashMap<u32, u32>,
+    resends: Resends,
+    pub budget: RepairBudget,
+    pub protection: Protection<Parity>,
+    /// Parity packets per two video packets for now, and whether the link has room for any.
+    pub halves: usize,
+    pub room: bool,
     pub bwe: BandwidthController,
     pub pacer: Pacer<Queued>,
     pub allocator: Allocator<Publication>,
+    /// Set while the downlink loses so much that large layers would mostly arrive with holes: when
+    /// it was last not calm.
+    pub lossy: Option<Instant>,
+    /// The path changed and what was on the way is gone: its video needs fresh keyframes.
+    pub refresh: bool,
     pub path: PathTracker<(u8, SocketAddr)>,
+    /// When anything last arrived over the path in use.
+    pub path_heard: Instant,
     pub last_sent: Instant,
     pub highest_twcc: u64,
     pub next_timeout: Instant,
     pub traffic: Traffic,
     pub metrics: PeerMetrics,
     last_totals: Option<(Instant, u64, u64)>,
+    /// Every RTP packet sent and received, in the clear, for the proving ground to count.
+    #[cfg(test)]
+    pub tap: Vec<crate::proving::Tapped>,
+    /// `(ssrc, sequence number)` of the parity packets sent on request.
+    #[cfg(test)]
+    pub repairs: HashSet<(u32, u16)>,
+    /// Packets the listener rebuilt from parity: a browser stops asking for those.
+    #[cfg(test)]
+    pub rebuilt: HashSet<(u32, u16)>,
 }
 
 pub(crate) fn protocol_code(protocol: Protocol) -> u8 {
@@ -125,22 +212,78 @@ pub(crate) fn protocol_code(protocol: Protocol) -> u8 {
 }
 
 fn ice_creds(sdp: &str) -> Option<IceCreds> {
-    let value = |key: &str| sdp.lines().find_map(|line| line.trim().strip_prefix(key)).map(str::to_string);
-    Some(IceCreds { ufrag: value("a=ice-ufrag:")?, pass: value("a=ice-pwd:")? })
+    let value = |key: &str| {
+        sdp.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map(str::to_string)
+    };
+    Some(IceCreds {
+        ufrag: value("a=ice-ufrag:")?,
+        pass: value("a=ice-pwd:")?,
+    })
 }
 
-/// str0m has no name for redundant audio, so it carries it as an unknown codec.
-fn name_red(sdp: String) -> String {
-    sdp.lines()
-        .flat_map(|line| match line.strip_prefix(&format!("a=rtpmap:{RED_PT} ")) {
-            Some(_) => vec![
-                format!("a=rtpmap:{RED_PT} red/48000/2"),
-                format!("a=fmtp:{RED_PT} 111/111"),
-            ],
-            None => vec![line.to_string()],
+// str0m drops codecs it has no name for when it reads a description, so redundant audio (RFC
+// 2198) is added to the descriptions we send and looked up in the ones we receive. The packets
+// themselves it carries as an unknown codec.
+
+/// Offer (or accept) redundant audio in every audio section that has Opus.
+pub(crate) fn add_red(sdp: &str) -> String {
+    let mut lines: Vec<String> = sdp.lines().map(str::to_string).collect();
+    let mut start = 0;
+    while start < lines.len() {
+        let end = (start + 1..lines.len())
+            .find(|&i| lines[i].starts_with("m="))
+            .unwrap_or(lines.len());
+        let opus = lines[start..end].iter().find_map(|line| {
+            let (pt, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            codec.starts_with("opus/").then(|| pt.to_string())
+        });
+        let fields: Vec<&str> = lines[start].split(' ').collect();
+        let red = RED_PT.to_string();
+        if lines[start].starts_with("m=audio")
+            && let Some(opus) = opus
+            && !fields.iter().skip(3).any(|field| *field == red)
+        {
+            // First in the list: the codec the other side should send.
+            let media = [&fields[..3], &[red.as_str()], &fields[3..]]
+                .concat()
+                .join(" ");
+            lines[start] = media;
+            lines.insert(end, format!("a=rtpmap:{red} red/48000/2"));
+            lines.insert(end + 1, format!("a=fmtp:{red} {opus}/{opus}"));
+            start = end + 2;
+        } else {
+            start = end;
+        }
+    }
+    lines.iter().map(|line| format!("{line}\r\n")).collect()
+}
+
+/// The mids of the sections that name redundant audio.
+fn red_mids(sdp: &str) -> HashSet<Mid> {
+    let red = format!("a=rtpmap:{RED_PT} red/48000");
+    let mut found = HashSet::new();
+    for section in sdp.split("\nm=").skip(1) {
+        if section.lines().any(|line| line.starts_with(&red))
+            && let Some(mid) = section.lines().find_map(|line| line.strip_prefix("a=mid:"))
+        {
+            found.insert(Mid::from(mid.trim()));
+        }
+    }
+    found
+}
+
+/// One certificate for the whole process: making one takes far longer than a room may be held up.
+pub fn certificate() -> Option<DtlsCert> {
+    static CERTIFICATE: OnceLock<Option<DtlsCert>> = OnceLock::new();
+    CERTIFICATE
+        .get_or_init(|| {
+            str0m::crypto::from_feature_flags()
+                .dtls_provider
+                .generate_certificate()
         })
-        .map(|line| line + "\r\n")
-        .collect()
+        .clone()
 }
 
 impl Peer {
@@ -158,6 +301,9 @@ impl Peer {
             .enable_raw_packets(true)
             .set_send_buffer_video(1_024)
             .set_stats_interval(Some(STATS_INTERVAL));
+        if let Some(certificate) = certificate() {
+            config = config.set_dtls_cert(certificate);
+        }
         config.codec_config().add_config(
             RED_PT.into(),
             None,
@@ -166,9 +312,18 @@ impl Peer {
             Some(2),
             Default::default(),
         );
+        config.codec_config().add_config(
+            protect::RED_PT.into(),
+            Some(protect::RED_RTX_PT.into()),
+            Codec::Unknown,
+            str0m::media::Frequency::NINETY_KHZ,
+            None,
+            Default::default(),
+        );
         let mut rtc = config.build(now);
         let candidate = |addr, protocol| {
-            Candidate::host(addr, protocol).map_err(|e| Error::Media(format!("invalid candidate: {e}")))
+            Candidate::host(addr, protocol)
+                .map_err(|e| Error::Media(format!("invalid candidate: {e}")))
         };
         rtc.add_local_candidate(candidate(udp, Protocol::Udp)?);
         if let Some(tcp) = tcp {
@@ -179,29 +334,54 @@ impl Peer {
             spotlight,
             rtc,
             remote_creds: None,
+            first_ufrag: None,
             offer_accepted: false,
             ready: false,
             connected: false,
             inbound: HashMap::new(),
+            screen_mids: HashSet::new(),
+            screens_live: HashSet::new(),
+            red_mids: HashSet::new(),
             meters: HashMap::new(),
             rids: HashMap::new(),
             audio: HashMap::new(),
+            listening: Listening::default(),
+            recent: HashMap::new(),
+            ufrags: VecDeque::new(),
             keyframe_asked: HashMap::new(),
             blocked_notice: HashMap::new(),
             seen: HashSet::new(),
             subscriptions: HashMap::new(),
             pending: None,
             cache_set: HashSet::new(),
+            resend_streams: HashMap::new(),
+            resends: Resends::default(),
+            budget: RepairBudget::default(),
+            protection: Protection::default(),
+            halves: 0,
+            room: false,
             bwe: BandwidthController::new(now),
             pacer: Pacer::default(),
             allocator: Allocator::default(),
+            lossy: None,
+            refresh: false,
             path: PathTracker::default(),
+            path_heard: now,
             last_sent: now,
             highest_twcc: 0,
             next_timeout: now,
             traffic: Traffic::default(),
-            metrics: PeerMetrics { ice_state: "new", ..Default::default() },
+            metrics: PeerMetrics {
+                ice_state: "new",
+                ..Default::default()
+            },
             last_totals: None,
+            #[cfg(test)]
+            tap: Vec::new(),
+            #[cfg(test)]
+            repairs: HashSet::new(),
+            #[cfg(test)]
+            rebuilt: HashSet::new(),
         })
     }
 
@@ -228,16 +408,21 @@ impl Peer {
     fn adopt_creds(&mut self, sdp: &str) {
         let Some(creds) = ice_creds(sdp) else { return };
         if self.remote_creds.is_some() {
-            self.rtc.direct_api().set_remote_ice_credentials(creds.clone());
+            self.rtc
+                .direct_api()
+                .set_remote_ice_credentials(creds.clone());
         }
         self.remote_creds = Some(creds);
     }
 
     pub fn accept_offer(&mut self, sdp: &str) -> Result<String> {
         if self.pending.is_some() {
-            return Err(Error::Media("answer the pending offer before starting another negotiation".into()));
+            return Err(Error::Media(
+                "answer the pending offer before starting another negotiation".into(),
+            ));
         }
-        let offer = SdpOffer::from_sdp_string(sdp).map_err(|e| Error::Media(format!("invalid SDP offer: {e}")))?;
+        let offer = SdpOffer::from_sdp_string(sdp)
+            .map_err(|e| Error::Media(format!("invalid SDP offer: {e}")))?;
         self.adopt_creds(sdp);
         let answer: SdpAnswer = self
             .rtc
@@ -245,7 +430,16 @@ impl Peer {
             .accept_offer(offer)
             .map_err(|e| Error::Media(format!("failed to accept SDP offer: {e}")))?;
         self.offer_accepted = true;
-        Ok(name_red(answer.to_sdp_string()))
+        if self.first_ufrag.is_none() {
+            self.first_ufrag = self.remote_ufrag().map(str::to_string);
+        }
+        let answer = answer.to_sdp_string();
+        // Only if the peer offered it under the number we use.
+        Ok(if red_mids(sdp).is_empty() {
+            answer
+        } else {
+            add_red(&answer)
+        })
     }
 
     pub fn add_remote_candidate(&mut self, candidate: &str) -> Result<()> {
@@ -260,11 +454,28 @@ impl Peer {
 
     pub fn mark_screen(&mut self, mid: &str) -> bool {
         let mid = Mid::from(mid);
-        let video = self
-            .rtc
-            .media(mid)
-            .is_some_and(|media| media.kind().is_video() && media.direction().is_receiving());
-        video && self.inbound.insert(mid, TrackKind::Screen) != Some(TrackKind::Screen)
+        if self.screen_mids.len() < MAX_PUBLICATIONS {
+            self.screen_mids.insert(mid);
+        }
+        match self.inbound.get_mut(&mid) {
+            Some(kind) if *kind == TrackKind::Camera => {
+                *kind = TrackKind::Screen;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Start taking media on a negotiated mid.
+    pub fn publishes(&mut self, mid: Mid, video: bool) {
+        let kind = match video {
+            false => TrackKind::Audio,
+            true if self.screen_mids.contains(&mid) => TrackKind::Screen,
+            true => TrackKind::Camera,
+        };
+        if self.inbound.len() < MAX_PUBLICATIONS {
+            self.inbound.entry(mid).or_insert(kind);
+        }
     }
 
     /// Offer what changed in what there is to receive.
@@ -289,25 +500,59 @@ impl Peer {
             }
         }
         for (source, kind) in publications {
-            if source.0 == id || self.subscriptions.contains_key(source) {
+            if &*source.0 == id || self.subscriptions.contains_key(source) {
                 continue;
             }
-            let media = if *kind == TrackKind::Audio { MediaKind::Audio } else { MediaKind::Video };
-            let mid = api.add_media(media, Direction::SendOnly, Some(source.0.clone()), None, None);
+            let media = if *kind == TrackKind::Audio {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            };
+            let mid = api.add_media(
+                media,
+                Direction::SendOnly,
+                Some(source.0.to_string()),
+                None,
+                None,
+            );
             tracks.push((source.clone(), mid, *kind));
         }
         let (offer, pending) = api.apply()?;
-        let sdp = name_red(offer.to_sdp_string());
-        self.pending = Some(PendingOffer { offer: pending, sdp: sdp.clone(), tracks: tracks.clone(), sent_at: now });
+        let mut sdp = add_red(&offer.to_sdp_string());
+        if self.parity_numbers_free() {
+            sdp = protect::add_parity(&sdp, "a=sendonly");
+        }
+        self.pending = Some(PendingOffer {
+            offer: pending,
+            sdp: sdp.clone(),
+            tracks: tracks.clone(),
+            sent_at: now,
+        });
         Some(Self::offer_event(id, sdp, &tracks))
+    }
+
+    /// str0m moves a payload type of ours if the peer's offer used its number for a codec of its
+    /// own; then there is no parity for this peer, since what was sent under it would be dropped.
+    fn parity_numbers_free(&self) -> bool {
+        self.rtc.codec_config().params().iter().any(|p| {
+            p.pt() == protect::RED_PT.into() && p.resend() == Some(protect::RED_RTX_PT.into())
+        })
     }
 
     fn offer_event(id: &str, sdp: String, tracks: &[(Publication, Mid, TrackKind)]) -> Event {
         let tracks = tracks
             .iter()
-            .map(|(source, mid, kind)| Track { peer: source.0.clone(), mid: mid.to_string(), kind: *kind })
+            .map(|(source, mid, kind)| Track {
+                peer: source.0.to_string(),
+                mid: mid.to_string(),
+                kind: *kind,
+            })
             .collect();
-        Event::SubscriptionOffer { peer: id.to_string(), sdp, tracks }
+        Event::SubscriptionOffer {
+            peer: id.to_string(),
+            sdp,
+            tracks,
+        }
     }
 
     /// The unanswered offer again: always if `now` is `None`, else once it is old.
@@ -324,12 +569,17 @@ impl Peer {
 
     /// Returns the publications this peer started receiving.
     pub fn accept_answer(&mut self, sdp: &str) -> Result<Vec<Publication>> {
-        let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::Media(format!("invalid SDP answer: {e}")))?;
+        let answer = SdpAnswer::from_sdp_string(sdp)
+            .map_err(|e| Error::Media(format!("invalid SDP answer: {e}")))?;
         let Some(pending) = self.pending.take() else {
             // An answer to an offer that was sent twice.
             return Ok(Vec::new());
         };
         self.adopt_creds(sdp);
+        self.red_mids = red_mids(sdp);
+        if self.parity_numbers_free() {
+            self.protection.negotiated(sdp);
+        }
         if let Err(error) = self.rtc.sdp_api().accept_answer(pending.offer, answer) {
             self.ready = false;
             return Err(Error::Media(format!("SDP answer was rejected: {error}")));
@@ -339,7 +589,12 @@ impl Peer {
         for (source, mid, kind) in pending.tracks {
             let subscription = old.remove(&source).unwrap_or_else(|| {
                 added.push(source.clone());
-                Subscription { mid, kind, forward: Forward::default() }
+                Subscription {
+                    mid,
+                    kind,
+                    forward: Forward::default(),
+                    bundle: Bundle::default(),
+                }
             });
             self.subscriptions.insert(source, subscription);
         }
@@ -348,7 +603,10 @@ impl Peer {
 
     /// Ask the publisher of `mid` for a keyframe on one layer, at most twice a second.
     pub fn request_keyframe(&mut self, mid: Mid, rank: u8, now: Instant) {
-        if self.inbound.get(&mid).is_none_or(|kind| *kind == TrackKind::Audio)
+        if self
+            .inbound
+            .get(&mid)
+            .is_none_or(|kind| *kind == TrackKind::Audio)
             || self
                 .keyframe_asked
                 .get(&(mid, rank))
@@ -364,16 +622,33 @@ impl Peer {
         }
     }
 
+    #[cfg(test)]
+    pub fn ssrc_of(&mut self, mid: Mid) -> u32 {
+        let mut api = self.rtc.direct_api();
+        api.stream_tx_by_mid(mid, None).map_or(0, |s| *s.ssrc())
+    }
+
     /// Hand one packet to str0m, which adds the header extensions and encrypts.
     pub fn write(&mut self, packet: Queued, nackable: bool) {
         let mut api = self.rtc.direct_api();
         let Some(stream) = api.stream_tx_by_mid(packet.mid, None) else {
             return;
         };
-        if nackable && self.cache_set.insert(packet.mid) {
-            // Keep three seconds for resends, and do not stop answering when many are asked for:
-            // on a lossy link that is exactly when they are needed.
-            stream.set_rtx_cache(1_024, Duration::from_secs(3), None);
+        let ssrc = *stream.ssrc();
+        // Which streams resend which, and so which carry video.
+        if packet.priority != Priority::Voice
+            && let Some(rtx) = stream.rtx()
+        {
+            self.resend_streams.insert(*rtx, ssrc);
+        }
+        if nackable {
+            if self.cache_set.insert(packet.mid) {
+                // str0m answers every request; which answers go out is decided in `sending`,
+                // as they leave.
+                stream.set_rtx_cache(1_024, Duration::from_secs(3), None);
+            }
+            self.resends
+                .sent(ssrc, packet.seq as u16, packet.priority, packet.received_at);
         }
         let _ = stream.write_rtp(
             packet.pt,
@@ -387,11 +662,81 @@ impl Peer {
         );
     }
 
+    /// str0m is about to send this packet. `false` to hold it back: it is a resend that is not
+    /// worth making.
+    pub fn sending(&mut self, header: &RtpHeader, packet: &[u8], now: Instant) -> bool {
+        let number = header.ext_vals.transport_cc;
+        let ssrc = *header.ssrc;
+        let Some(&original) = self.resend_streams.get(&ssrc) else {
+            if let Some(number) = number {
+                self.resends.numbered(ssrc, header.sequence_number, number);
+            }
+            // Voice is counted where its copies are decided, parity where it was granted.
+            let parity = *header.payload_type == protect::RED_PT
+                && packet
+                    .get(header.header_len)
+                    .is_some_and(|inner| inner & 0x7f == protect::PARITY_PT);
+            if !parity && header.ext_vals.audio_level.is_none() && self.is_video(ssrc) {
+                self.budget.media(false, packet.len(), now);
+            }
+            return true;
+        };
+        // A resend starts with the sequence number of what it resends.
+        let Some(&[high, low]) = packet.get(header.header_len..header.header_len + 2) else {
+            return true;
+        };
+        self.budget.set_link(self.link_bps());
+        let round_trip = self.metrics.rtt_ms.map(Duration::from_millis);
+        let verdict = self.resends.request(
+            original,
+            u16::from_be_bytes([high, low]),
+            number,
+            packet.len(),
+            round_trip,
+            self.bwe.loss() <= QUIET_LOSS && self.bwe.reorders(now),
+            self.lossy.is_some(),
+            &mut self.budget,
+            now,
+        );
+        verdict == Verdict::Send
+    }
+
+    /// The receiver reported the packet with this transport-wide number.
+    pub fn delivered(&mut self, number: u16) {
+        self.resends.arrived(number);
+    }
+
+    /// Whether emergency repair acts for this listener: it is on, and the downlink counts as
+    /// lossy. A healthier one is served as usual, so that it can be turned on for everyone.
+    pub fn in_emergency(&self) -> bool {
+        self.budget.emergency() && self.lossy.is_some()
+    }
+
+    /// What repair may count on the link carrying. In an emergency on a link losing much, more
+    /// than the estimate: that follows what arrives, well under what such a link takes, and
+    /// held to it repair is starved where it is wanted most.
+    pub fn link_bps(&self) -> u64 {
+        let loss = self.bwe.loss();
+        let more = match self.in_emergency() {
+            // Half as much again on top of what is lost on the way.
+            true => 1.5 / (1.0 - loss.min(0.5)),
+            false => 1.0,
+        };
+        (self.bwe.estimate_bps() as f32 * more) as u64
+    }
+
+    fn is_video(&self, ssrc: u32) -> bool {
+        self.resend_streams
+            .values()
+            .any(|&original| original == ssrc)
+    }
+
     pub fn totals(&mut self, at: Instant, received: u64, sent: u64) {
         if let Some((before, received_before, sent_before)) = self.last_totals {
             let seconds = at.saturating_duration_since(before).as_secs_f64();
             if seconds > 0.0 {
-                let rate = |now: u64, then: u64| (now.saturating_sub(then) as f64 * 8.0 / seconds) as u64;
+                let rate =
+                    |now: u64, then: u64| (now.saturating_sub(then) as f64 * 8.0 / seconds) as u64;
                 self.metrics.inbound_bps = Some(rate(received, received_before));
                 self.metrics.outbound_bps = Some(rate(sent, sent_before));
             }
@@ -399,10 +744,47 @@ impl Peer {
         self.last_totals = Some((at, received, sent));
         if let Some(since) = self.traffic.since {
             let seconds = at.saturating_duration_since(since).as_secs_f64().max(0.1);
-            let [ai, vi, ao, vo] = self.traffic.bytes.map(|bytes| (bytes as f64 * 8.0 / seconds) as u64);
+            let [ai, vi, ao, vo] = self
+                .traffic
+                .bytes
+                .map(|bytes| (bytes as f64 * 8.0 / seconds) as u64);
             (self.metrics.audio_in_bps, self.metrics.video_in_bps) = (ai, vi);
             (self.metrics.audio_out_bps, self.metrics.video_out_bps) = (ao, vo);
         }
-        self.traffic = Traffic { bytes: [0; 4], since: Some(at) };
+        self.traffic = Traffic {
+            bytes: [0; 4],
+            since: Some(at),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_peer_cannot_publish_or_mark_without_limit() {
+        let udp = "192.0.2.1:4000".parse().unwrap();
+        let mut peer = Peer::new(1, false, udp, None, Instant::now()).unwrap();
+        for n in 0..1_000 {
+            let mid = format!("m{n}");
+            peer.publishes(Mid::from(mid.as_str()), false);
+            peer.mark_screen(&mid);
+        }
+        assert_eq!(peer.inbound.len(), MAX_PUBLICATIONS);
+        assert_eq!(peer.screen_mids.len(), MAX_PUBLICATIONS);
+    }
+
+    #[test]
+    fn redundant_audio_is_added_to_audio_sections_only() {
+        let sdp = "v=0\r\nm=audio 9 X 111\r\na=mid:a\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 X 96\r\na=mid:v\r\na=rtpmap:96 VP8/90000\r\n";
+        let added = add_red(sdp);
+        assert!(added.contains("m=audio 9 X 63 111\r\n"), "{added}");
+        assert!(
+            added.contains("a=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\nm=video 9 X 96\r\n"),
+            "{added}"
+        );
+        assert_eq!(add_red(&added), added);
+        assert_eq!(red_mids(&added), HashSet::from([Mid::from("a")]));
     }
 }

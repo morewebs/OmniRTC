@@ -7,8 +7,13 @@
 mod forward;
 mod meter;
 mod peer;
+#[cfg(test)]
+mod proving;
 mod room;
 mod server;
+#[cfg(test)]
+mod tests;
+mod voices;
 
 use std::fmt;
 
@@ -35,7 +40,11 @@ pub struct Permissions {
 
 impl Permissions {
     pub fn all() -> Self {
-        Permissions { audio: true, video: true, screen: true }
+        Permissions {
+            audio: true,
+            video: true,
+            screen: true,
+        }
     }
 
     pub fn allows(&self, kind: TrackKind) -> bool {
@@ -65,12 +74,25 @@ pub enum Event {
         protocol: &'static str,
     },
     /// The first media packet of a kind arriving from (`in`) or sent to (`out`) a peer.
-    FirstMedia { peer: String, kind: TrackKind, direction: &'static str },
-    ActiveSpeakers { speakers: Vec<Speaker> },
+    FirstMedia {
+        peer: String,
+        kind: TrackKind,
+        direction: &'static str,
+    },
+    ActiveSpeakers {
+        speakers: Vec<Speaker>,
+    },
     /// A peer sent media it may not publish.
-    Blocked { peer: String, kind: TrackKind },
+    Blocked {
+        peer: String,
+        kind: TrackKind,
+    },
     /// Send this offer to the peer and pass its answer to [`Room::accept_answer`].
-    SubscriptionOffer { peer: String, sdp: String, tracks: Vec<Track> },
+    SubscriptionOffer {
+        peer: String,
+        sdp: String,
+        tracks: Vec<Track>,
+    },
 }
 
 #[derive(Debug)]

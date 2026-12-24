@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { MediaConnection } from './media.js';
 import { restartAnswer } from './sdp.js';
 import { SignalSocket } from './socket.js';
 
@@ -42,4 +43,55 @@ test('the signalling socket retries after a loss and replaces one that stays sil
   assert.equal(made[1].readyState, 3);
   assert.ok(made.length >= 3);
   socket.stop();
+});
+
+/** A connection whose restarts are only counted, on a clock of its own. */
+function watched(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: class {} });
+  media.firstAnswer = 'x';
+  media.enqueue = () => Promise.resolve();
+  let restarts = 0;
+  media.log = (what) => { restarts += what === 'restart' ? 1 : 0; };
+  return {
+    media,
+    restarts: () => restarts,
+    /** Poll for `ms`; `pairs` are the bytes each path has received so far. */
+    run(ms, pairs) {
+      for (let passed = 0; passed < ms; passed += 100) {
+        t.mock.timers.tick(100);
+        const now = pairs();
+        media.watchPath([...now.values()].reduce((a, b) => a + b, 0), Date.now(), now);
+      }
+    },
+  };
+}
+
+test('a dead path is given up within half a second, every time', (t) => {
+  const { run, restarts } = watched(t);
+  const got = new Map([['a', 0]]);
+  const flow = (id) => () => { got.set(id, (got.get(id) || 0) + 100); return new Map(got); };
+  run(4000, flow('a'));
+  run(500, () => new Map(got));
+  assert.equal(restarts(), 1);
+  run(2000, flow('b'));
+  run(500, () => new Map(got));
+  assert.equal(restarts(), 2);
+});
+
+test('a path that was only late is not given up again and again', (t) => {
+  const { media, run, restarts } = watched(t);
+  const got = new Map([['a', 0]]);
+  const flow = () => { got.set('a', got.get('a') + 100); return new Map(got); };
+  run(4000, flow);
+  for (let stall = 0; stall < 8; stall += 1) {
+    run(1500, () => new Map(got));
+    run(500, flow);
+  }
+  assert.equal(restarts(), 2);
+  // Told that the network is another one, it is quick again.
+  media.moved('online');
+  run(1500, flow);
+  run(500, () => new Map(got));
+  assert.equal(restarts(), 4);
 });

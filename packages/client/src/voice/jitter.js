@@ -1,6 +1,9 @@
 // One speaker's jitter buffer: decides, each time the sound card wants more, what to play.
 // The delay follows how late frames really become usable (network jitter and repair alike).
-const HISTORY_MS = 8000;
+const HISTORY_MS = 5000;
+const STALE_MS = 1500; // arriving this late says nothing about the link
+const REPAIR_WAIT_MS = 300; // a repair slower than this is not worth holding everything back for
+const DRIFT = 0.001; // how fast the best-ever trip is forgotten: clocks differ, routes change
 
 export class JitterBuffer {
   constructor() {
@@ -12,16 +15,23 @@ export class JitterBuffer {
     this.frames = new Map();
     this.samples = []; // { at, offset, rebuilt }
     this.next = null;
+    this.first = null; // oldest frame that came straight from the link
     this.frameMs = 20;
     this.lastArrival = 0;
+    this.floor = Infinity;
+    this.floorAt = 0;
     this.target = 60;
     // For the report to the speaker.
     this.gap = { first: null, last: null, direct: 0, longest: 0 };
+    this.settled = false; // the first report covers the connection starting up
   }
 
   push(seq, data, now, { rebuilt = false, frameMs = this.frameMs } = {}) {
     if (now - this.lastArrival > 1500) this.reset();
     this.lastArrival = now;
+    // Repairs in the first packets reach back before we were listening: that is not lateness.
+    if (rebuilt && (this.first === null || seq < this.first)) return;
+    this.first ??= seq;
     if (frameMs !== this.frameMs) {
       this.frameMs = frameMs;
       this.samples = [];
@@ -29,7 +39,13 @@ export class JitterBuffer {
     if (!rebuilt) this.observe(seq);
     else this.stats.rebuilt++;
     this.stats.received++;
-    this.samples.push({ at: now, offset: now - seq * this.frameMs, rebuilt });
+    const offset = now - seq * this.frameMs;
+    // The best trip ever seen, so that a queue that stays is still seen as a queue.
+    if (!rebuilt) {
+      this.floor = Math.min(this.floor + (now - this.floorAt) * DRIFT, offset);
+      this.floorAt = now;
+    }
+    if (!(offset - this.baseline() > (rebuilt ? REPAIR_WAIT_MS : STALE_MS))) this.samples.push({ at: now, offset, rebuilt });
     while (this.samples.length && now - this.samples[0].at > HISTORY_MS) this.samples.shift();
     if (this.next !== null && seq < this.next) {
       this.stats.late++;
@@ -58,9 +74,12 @@ export class JitterBuffer {
     const out = {
       loss: Math.max(0, 1 - g.direct / expected),
       burst: g.longest,
-      queueMs: recent.length ? Math.max(0, recent[recent.length >> 1] - this.baseline()) : 0,
+      queueMs: recent.length ? Math.max(0, recent[recent.length >> 1] - this.floor) : 0,
     };
     this.gap = { first: g.last + 1, last: g.last, direct: 0, longest: 0 };
+    const first = !this.settled;
+    this.settled = true;
+    if (first) return null;
     return out;
   }
 
@@ -77,8 +96,8 @@ export class JitterBuffer {
     const late = this.samples.map((s) => s.offset - base).sort((a, b) => a - b);
     const p = late[Math.min(late.length - 1, Math.floor(late.length * 0.98))];
     const wanted = Math.min(700, Math.max(20, p) + 20);
-    // Grow at once, shrink gently: about 20 ms per second.
-    this.target = wanted > this.target ? wanted : Math.max(wanted, this.target - 0.4);
+    // Grow at once, shrink steadily: about 150 ms per second.
+    this.target = wanted > this.target ? wanted : Math.max(wanted, this.target - 3);
     return this.target;
   }
 
@@ -104,7 +123,6 @@ export class JitterBuffer {
       delay -= skip * this.frameMs;
       for (const k of this.frames.keys()) if (k < this.next) this.frames.delete(k);
     }
-    this.delay = delay;
     if (delay < target - this.frameMs) return { action: 'wait' };
     const data = this.frames.get(this.next);
     if (data) {

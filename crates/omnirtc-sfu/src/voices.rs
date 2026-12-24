@@ -1,0 +1,382 @@
+//! The server's side of rationing voice (see [`omnirtc_core::ration`]): what each microphone
+//! sends, which speakers a starved listener takes, and the frames waiting to share a packet.
+
+use std::time::{Duration, Instant};
+
+use omnirtc_core::opus;
+use omnirtc_core::ration::{Plan, Ration};
+use omnirtc_core::red::{self, Frame, History};
+use str0m::rtp::ExtensionValues;
+
+use crate::forward::Forward;
+
+/// A microphone silent this long takes no room.
+const SENDING: Duration = Duration::from_secs(1);
+/// Loss met with a queue this long is taken for overflow, not for a radio fading.
+const OVERFLOW_QUEUE_MS: f64 = 30.0;
+/// How long the estimator's loss figure looks back.
+const LOSS_WINDOW: Duration = Duration::from_secs(3);
+const RUNS_REMEMBERED: Duration = Duration::from_secs(30);
+/// What a voice is taken to cost until somebody has been heard talking.
+const VOICE_BPS: u64 = 24_000;
+
+/// Which earlier frames to repeat for a listener, `fit` being how many copies of every voice the
+/// link has room for: those of [`red::copies_for`], but where not all of them go, a run of loss
+/// takes the neighbouring copy with it, so the one farthest back comes first.
+fn copies(loss: f32, burst: usize, congested: bool, fit: usize) -> Vec<u64> {
+    let bursty = burst >= 4 && loss > 0.02;
+    let full = red::copies_for(loss, burst, false);
+    let order: &[u64] = match bursty {
+        true => &[12, 1, 2, 3],
+        false => full,
+    };
+    // A full link gets one at most: its drops are partly its own queue, which copies deepen, and
+    // without a run that means none until the loss is more than a stray packet.
+    let most = match congested {
+        true if bursty => 1,
+        true => usize::from(loss > 0.05),
+        false => full.len(),
+    };
+    order.iter().copied().take(fit.min(most)).collect()
+}
+
+/// One published microphone.
+#[derive(Default)]
+pub(crate) struct Microphone {
+    pub history: History,
+    /// The sound it sends, without headers or copies.
+    pub bps: f64,
+    pub heard: Option<Instant>,
+    /// Its packets say how loud they are. Without that it always counts as speaking.
+    pub levelled: bool,
+}
+
+impl Microphone {
+    pub fn measure(&mut self, frame: &[u8], now: Instant) {
+        let ticks = opus::single_ticks(frame).unwrap_or(960);
+        let bps = frame.len() as f64 * 8.0 * 48_000.0 / f64::from(ticks);
+        self.bps += (bps - self.bps) * if self.heard.is_none() { 1.0 } else { 0.05 };
+        self.heard = Some(now);
+    }
+
+    pub fn sending(&self, now: Instant) -> bool {
+        self.heard
+            .is_some_and(|at| now.saturating_duration_since(at) < SENDING)
+    }
+}
+
+/// How one listener is being served.
+pub(crate) struct Listening {
+    ration: Ration,
+    pub plan: Plan,
+    /// The sound of one voice, as last heard from somebody talking. A muted microphone sends
+    /// next to nothing and says nothing about what talk costs.
+    voice_bps: u64,
+    /// Copies of earlier frames that still fit beside what the plan takes.
+    pub copies: usize,
+    /// When a queue last stood or the link was full.
+    queued: Option<Instant>,
+    /// When the link last lost a run of packets.
+    ran: Option<Instant>,
+    /// The speakers being forwarded while only speakers are.
+    chosen: Vec<String>,
+}
+
+impl Default for Listening {
+    fn default() -> Self {
+        Listening {
+            ration: Ration::default(),
+            plan: Plan::default(),
+            voice_bps: VOICE_BPS,
+            copies: usize::MAX,
+            ran: None,
+            queued: None,
+            chosen: Vec::new(),
+        }
+    }
+}
+
+impl Listening {
+    /// `room` is what voice may take of this listener's link, `sending` how many microphones
+    /// are open and `spoken` the sound of each that is being spoken into.
+    pub fn update(&mut self, room: u64, sending: usize, spoken: &[u64], lossy: bool, now: Instant) {
+        let talking = spoken.len();
+        if let Some(mean) = spoken.iter().sum::<u64>().checked_div(talking as u64) {
+            self.voice_bps = mean;
+        }
+        let bps = self.voice_bps;
+        self.plan = self.ration.update(room, sending, talking, bps, lossy, now);
+        let streams = match self.plan.everyone {
+            true => sending,
+            false => talking.min(self.plan.speakers),
+        };
+        self.copies = room
+            .saturating_sub(self.plan.cost_bps)
+            .checked_div(streams as u64 * bps)
+            .map_or(usize::MAX, |copies| copies as usize);
+    }
+
+    /// Which earlier frames go with each frame of a voice.
+    pub fn repeats(
+        &mut self,
+        mut loss: f32,
+        mut burst: usize,
+        congested: bool,
+        queue_ms: f64,
+        now: Instant,
+    ) -> Vec<u64> {
+        // Runs of loss come with quiet seconds in between, and the next one is not announced:
+        // a link that had one stays protected for a while.
+        // Not on a full link or behind a queue: what drops then is overflow, not the radio.
+        if queue_ms > OVERFLOW_QUEUE_MS || congested {
+            self.queued = Some(now);
+        }
+        let overflow = self
+            .queued
+            .is_some_and(|at| now.saturating_duration_since(at) < LOSS_WINDOW);
+        if burst >= 4 && loss > 0.02 && !overflow {
+            self.ran = Some(now);
+        }
+        if self
+            .ran
+            .is_some_and(|at| now.saturating_duration_since(at) < RUNS_REMEMBERED)
+        {
+            (loss, burst) = (loss.max(0.03), burst.max(4));
+        }
+        copies(loss, burst, congested, self.copies)
+    }
+
+    /// Whether `publisher` is forwarded, `talking` being everyone else now speaking, loudest
+    /// first. A speaker keeps the place until falling silent, so that voices are not cut off.
+    pub fn takes(&mut self, publisher: &str, talking: &[&str]) -> bool {
+        self.chosen.retain(|c| talking.contains(&c.as_str()));
+        for name in talking {
+            if self.chosen.len() >= self.plan.speakers {
+                break;
+            }
+            if !self.chosen.iter().any(|c| c == name) {
+                self.chosen.push(name.to_string());
+            }
+        }
+        self.chosen.truncate(self.plan.speakers);
+        self.chosen.iter().any(|c| c == publisher)
+    }
+}
+
+/// One packet to send, numbered as the publisher numbers it.
+pub(crate) struct Packed {
+    pub frame: Frame,
+    pub marker: bool,
+    pub ext: ExtensionValues,
+    pub received_at: Instant,
+    /// The numbers of the other frames inside.
+    others: Vec<u64>,
+}
+
+impl Packed {
+    /// Give this packet its place in the listener's numbering; the other frames take none.
+    pub fn number(&self, forward: &mut Forward, now: Instant) -> (u64, u32) {
+        let numbered = forward.audio(self.frame.seq, self.frame.timestamp, now);
+        for &seq in &self.others {
+            forward.drop_audio(seq);
+        }
+        numbered
+    }
+}
+
+struct Waiting {
+    frame: Frame,
+    marker: bool,
+    ext: ExtensionValues,
+    received_at: Instant,
+    since: Instant,
+}
+
+/// Whether `frame` was spoken no later than the one at `timestamp`.
+fn before(frame: &Frame, timestamp: u32) -> bool {
+    timestamp.wrapping_sub(frame.timestamp) < u32::MAX / 2
+}
+
+/// The frames as one packet.
+fn packed(waiting: &[Waiting]) -> Option<Packed> {
+    let mut rest = waiting.iter();
+    let first = rest.next()?;
+    let data = match waiting.len() {
+        1 => first.frame.data.clone(),
+        _ => {
+            let parts: Vec<&[u8]> = waiting.iter().map(|w| &w.frame.data[..]).collect();
+            opus::join(&parts)?
+        }
+    };
+    Some(Packed {
+        frame: Frame {
+            data,
+            ..first.frame.clone()
+        },
+        marker: first.marker,
+        ext: first.ext.clone(),
+        received_at: first.received_at,
+        others: rest.map(|w| w.frame.seq).collect(),
+    })
+}
+
+/// Frames of one speaker waiting to leave for one listener in one packet.
+#[derive(Default)]
+pub(crate) struct Bundle {
+    waiting: Vec<Waiting>,
+    newest: Option<u32>,
+    /// The packet sent before, for repeating on a lossy link.
+    last: Option<Frame>,
+}
+
+impl Bundle {
+    /// Take one single-frame packet. Returns the packets that are now ready.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        frames: usize,
+        frame: &Frame,
+        marker: bool,
+        ext: ExtensionValues,
+        received_at: Instant,
+        now: Instant,
+    ) -> Vec<Packed> {
+        let mut ready = Vec::new();
+        let waiting = Waiting {
+            frame: frame.clone(),
+            marker,
+            ext,
+            received_at,
+            since: now,
+        };
+        // Overtaken on the way, or recovered late: it has missed its packet, so it goes alone.
+        if self.newest.is_some_and(|newest| before(frame, newest)) {
+            ready.extend(packed(&[waiting]));
+            return ready;
+        }
+        let ticks = opus::frame_ticks(frame.data.first().copied().unwrap_or(0));
+        let follows = self.waiting.last().is_some_and(|w| {
+            w.frame.timestamp.wrapping_add(ticks) == frame.timestamp
+                && w.frame.data.first() == frame.data.first()
+        });
+        if !follows {
+            ready.extend(self.flush());
+        }
+        self.newest = Some(frame.timestamp);
+        self.waiting.push(waiting);
+        if self.waiting.len() as u32 * ticks >= frames as u32 * 960 {
+            ready.extend(self.flush());
+        }
+        ready
+    }
+
+    /// Whether frames have waited longer than the packet was going to take to fill.
+    pub fn overdue(&self, frames: usize, now: Instant) -> bool {
+        let limit = Duration::from_millis(20 * frames as u64 + 10);
+        self.waiting
+            .first()
+            .is_some_and(|w| now.saturating_duration_since(w.since) >= limit)
+    }
+
+    /// Whatever is waiting, as one packet.
+    pub fn flush(&mut self) -> Option<Packed> {
+        packed(&std::mem::take(&mut self.waiting))
+    }
+
+    /// The payload of `frame`, sent as number `seq`, with the packet before it repeated.
+    pub fn repeat(&mut self, opus_pt: u8, seq: u64, frame: &Frame, copy: bool) -> Option<Vec<u8>> {
+        // A late frame has no earlier one to take along.
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|last| before(frame, last.timestamp))
+        {
+            return None;
+        }
+        let now = Frame {
+            seq,
+            ..frame.clone()
+        };
+        let before = self.last.replace(now.clone()).filter(|_| copy)?;
+        let mut history = History::default();
+        history.insert(Frame {
+            seq: seq.checked_sub(1)?,
+            ..before
+        });
+        Some(red::build(opus_pt, &now, &history, &[1]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_that_was_overtaken_is_sent_alone() {
+        let now = Instant::now();
+        let mut bundle = Bundle::default();
+        let mut push = |n: u64| {
+            // 20 ms of fullband sound, one frame to the packet.
+            let frame = Frame {
+                seq: n,
+                timestamp: n as u32 * 960,
+                data: vec![0x78, n as u8],
+            };
+            let ext = ExtensionValues::default();
+            let sent = bundle.push(2, &frame, false, ext, now, now);
+            sent.iter().map(|p| p.frame.seq).collect::<Vec<_>>()
+        };
+        assert_eq!(push(1), []);
+        // 2 is late: 1 cannot share with 3.
+        assert_eq!(push(3), [1]);
+        assert_eq!(push(2), [2]);
+        assert_eq!(push(4), [3]);
+    }
+
+    #[test]
+    fn a_place_passes_on_only_when_its_speaker_falls_silent() {
+        let mut listening = Listening::default();
+        listening.plan.speakers = 2;
+        assert!(listening.takes("a", &["a", "b", "c"]));
+        assert!(listening.takes("b", &["a", "b", "c"]));
+        // Louder than both, but nobody is cut off for it.
+        assert!(!listening.takes("c", &["c", "a", "b"]));
+        // The first one stops: the place is taken at once.
+        assert!(listening.takes("c", &["c", "b"]));
+        assert!(!listening.takes("a", &["a", "c", "b"]));
+    }
+
+    #[test]
+    fn where_not_every_copy_goes_a_run_of_loss_is_met_from_far_back() {
+        // With room for all of them, the usual ones.
+        assert_eq!(copies(0.1, 1, false, 9), red::copies_for(0.1, 1, false));
+        assert_eq!(copies(0.05, 8, false, 9).len(), 4);
+        // Runs take the neighbour along, so the far copy comes first.
+        assert_eq!(copies(0.05, 8, false, 1), [12]);
+        assert_eq!(copies(0.05, 8, false, 0), []);
+        // A full link: one at most, and none for a stray packet.
+        assert_eq!(copies(0.3, 1, true, 9), [1]);
+        assert_eq!(copies(0.3, 8, true, 9), [12]);
+        assert_eq!(copies(0.03, 1, true, 9), []);
+    }
+
+    #[test]
+    fn a_link_that_lost_a_run_stays_protected_but_not_one_that_only_overflowed() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let repeats = |listening: &mut Listening, loss, burst, queue_ms, s| {
+            listening.repeats(loss, burst, false, queue_ms, at(s))
+        };
+        let mut radio = Listening::default();
+        assert_eq!(repeats(&mut radio, 0.0, 0, 0.0, 0), []);
+        assert!(repeats(&mut radio, 0.1, 8, 0.0, 1).contains(&12));
+        // The quiet seconds between two fades.
+        assert!(repeats(&mut radio, 0.0, 0, 0.0, 20).contains(&12));
+        assert_eq!(repeats(&mut radio, 0.0, 0, 0.0, 40), []);
+        let mut full = Listening::default();
+        repeats(&mut full, 0.1, 8, 450.0, 1);
+        // The queue has drained, the loss is still in the estimator's figure.
+        repeats(&mut full, 0.1, 8, 0.0, 2);
+        assert_eq!(repeats(&mut full, 0.0, 0, 0.0, 20), []);
+    }
+}

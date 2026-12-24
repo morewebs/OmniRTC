@@ -112,6 +112,22 @@ test('jitter raises the delay instead of losing frames', () => {
   assert.ok(buffer.target > 70 && buffer.target < 140, String(buffer.target));
 });
 
+test('a late burst at the start is forgotten within seconds', () => {
+  const { buffer } = play({ delayOf: (i) => (i < 50 ? 800 - i * 15 : 30), count: 600 });
+  assert.ok(buffer.target < 60, String(buffer.target));
+});
+
+test('a queue that stays is still reported', () => {
+  const buffer = new JitterBuffer();
+  for (let i = 0; i < 1000; i++) {
+    buffer.push(i, {}, i * 20 + (i < 100 ? 30 : 430));
+    buffer.pull(i * 20 + 500);
+    if (i % 50 === 49 && i < 999) buffer.report();
+  }
+  buffer.gap.first = 900;
+  assert.ok(buffer.report().queueMs > 300);
+});
+
 test('order is kept and a lost frame is covered once', () => {
   const { actions, played } = play({ delayOf: (i) => (i % 50 === 25 ? null : 30) });
   assert.ok(actions.lost >= 8 && actions.lost <= 10);
@@ -122,6 +138,13 @@ test('a sender clock 0.1% fast does not build up delay', () => {
   const { buffer, played } = play({ delayOf: () => 30, count: 6000, rate: 0.999 });
   assert.ok(played.length > 5900, String(played.length));
   assert.ok(buffer.target < 80);
+});
+
+test('a clean link keeps the protection light', () => {
+  const controller = new Controller();
+  controller.update(0);
+  controller.report('b', { loss: 0, burst: 0, queueMs: 0 }, 1000);
+  assert.equal(controller.level.repairs, 1);
 });
 
 test('protection follows loss and stays inside the budget', () => {

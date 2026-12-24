@@ -1,0 +1,448 @@
+//! Turning what was sent and what arrived into numbers.
+
+use std::collections::{HashMap, HashSet};
+
+use omnirtc_core::red;
+use str0m::rtp::RtpHeader;
+
+use super::media::{self, Part};
+
+/// A voice frame arriving later than this after it was spoken is not heard.
+pub const PLAYOUT_US: u64 = 700_000;
+/// A picture that stands this long is frozen.
+const FROZEN_US: u64 = 500_000;
+
+/// An RTP packet as one end saw it, before encryption or after decryption.
+pub(crate) struct Tapped {
+    pub sent: bool,
+    pub pt: u8,
+    pub ssrc: u32,
+    pub seq: u16,
+    pub padding: usize,
+    pub payload: Vec<u8>,
+}
+
+impl Tapped {
+    /// `packet` is the whole packet as sent.
+    pub fn new(sent: bool, header: &RtpHeader, packet: &[u8]) -> Self {
+        let mut payload = packet[header.header_len.min(packet.len())..].to_vec();
+        let mut padding = 0;
+        if header.has_padding {
+            padding = usize::from(payload.last().copied().unwrap_or(0)).min(payload.len());
+            payload.truncate(payload.len() - padding);
+        }
+        Tapped {
+            sent,
+            pt: *header.payload_type,
+            ssrc: *header.ssrc,
+            seq: header.sequence_number,
+            padding,
+            payload,
+        }
+    }
+
+    /// `payload` is already without header and padding.
+    pub fn received(header: &RtpHeader, payload: &[u8]) -> Self {
+        Tapped {
+            sent: false,
+            pt: *header.payload_type,
+            ssrc: *header.ssrc,
+            seq: header.sequence_number,
+            padding: 0,
+            payload: payload.to_vec(),
+        }
+    }
+}
+
+/// Something that only has to arrive once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unit {
+    Voice(u32),
+    Video(Part),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Media,
+    Resend,
+    Copy,
+}
+
+/// The negotiated payload types.
+#[derive(Default)]
+pub struct Types {
+    pub opus: u8,
+    pub red: u8,
+    pub video: Vec<u8>,
+    pub resend: Vec<u8>,
+}
+
+impl Types {
+    /// What one packet carries, with the bytes each part costs. A new way of repairing is a new
+    /// case here.
+    pub fn units(&self, packet: &Tapped) -> Vec<(Unit, usize, Kind)> {
+        let payload = &packet.payload;
+        let video = |data: &[u8], kind| {
+            media::about(data)
+                .map(|about| (Unit::Video(about.part), data.len(), kind))
+                .into_iter()
+                .collect()
+        };
+        if packet.pt == self.red {
+            let frames = red::parse(payload, 1 << 32, 0).unwrap_or_default();
+            let count = frames.len();
+            frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, frame)| {
+                    let unit = Unit::Voice(media::voice_number(&frame.data)?);
+                    Some(if i + 1 == count {
+                        (unit, frame.data.len(), Kind::Media)
+                    } else {
+                        (unit, frame.data.len() + 4, Kind::Copy)
+                    })
+                })
+                .collect()
+        } else if packet.pt == self.opus {
+            media::voice_number(payload)
+                .map(|n| (Unit::Voice(n), payload.len(), Kind::Media))
+                .into_iter()
+                .collect()
+        } else if self.video.contains(&packet.pt) {
+            video(payload, Kind::Media)
+        } else if self.resend.contains(&packet.pt) && payload.len() > 2 {
+            // The original sequence number comes first.
+            video(&payload[2..], Kind::Resend)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// What crossed the link under test.
+#[derive(Default)]
+pub struct Ledger {
+    sent: Vec<(Unit, usize, Kind)>,
+    arrived: Vec<(Unit, Kind)>,
+    padding: usize,
+}
+
+impl Ledger {
+    pub fn sent(&mut self, types: &Types, packet: &Tapped) {
+        self.padding += packet.padding;
+        self.sent.extend(types.units(packet));
+    }
+
+    pub fn arrived(&mut self, types: &Types, packet: &Tapped) {
+        let units = types.units(packet).into_iter();
+        self.arrived
+            .extend(units.map(|(unit, _, kind)| (unit, kind)));
+    }
+
+    /// Resent, redundant and needless bytes, each as a percent of the media sent. A repair is
+    /// needless if what it carries arrived anyway, first time round or by another repair.
+    pub fn overhead(&self) -> (f64, f64, f64) {
+        let original: HashSet<Unit> = self
+            .arrived
+            .iter()
+            .filter(|(_, kind)| *kind == Kind::Media)
+            .map(|(unit, _)| *unit)
+            .collect();
+        let mut first_repair = HashMap::new();
+        for &(unit, kind) in &self.arrived {
+            if kind != Kind::Media {
+                first_repair.entry(unit).or_insert(kind);
+            }
+        }
+        let (mut media, mut resent, mut redundant, mut needless) = (0, 0, self.padding, 0);
+        let mut useful = HashSet::new();
+        for &(unit, bytes, kind) in &self.sent {
+            match kind {
+                Kind::Media => {
+                    media += bytes;
+                    continue;
+                }
+                Kind::Resend => resent += bytes,
+                Kind::Copy => redundant += bytes,
+            }
+            // One repair of the kind that got there first was needed, if the original never came.
+            let needed = !original.contains(&unit)
+                && first_repair.get(&unit) == Some(&kind)
+                && useful.insert(unit);
+            let lost_altogether = !original.contains(&unit) && !first_repair.contains_key(&unit);
+            if !needed && !lost_altogether {
+                needless += bytes;
+            }
+        }
+        let share = |bytes: usize| 100.0 * bytes as f64 / media.max(1) as f64;
+        (share(resent), share(redundant), share(needless))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Video {
+    pub fps: f64,
+    /// Share of the frames shown that came from the large layer.
+    pub high_pct: f64,
+    pub frozen_pct: f64,
+}
+
+impl Video {
+    pub fn new(shown: &[(u64, u8, u8)], source: u8, from: u64, to: u64) -> Self {
+        let frames: Vec<(u64, u8)> = shown
+            .iter()
+            .filter(|f| f.1 == source && (from..to).contains(&f.0))
+            .map(|f| (f.0, f.2))
+            .collect();
+        let mut frozen = 0;
+        let mut last = from;
+        for at in frames.iter().map(|f| f.0).chain([to]) {
+            if at - last > FROZEN_US {
+                frozen += at - last;
+            }
+            last = at;
+        }
+        let high = frames.iter().filter(|f| f.1 == 2).count();
+        Video {
+            fps: frames.len() as f64 * 1e6 / (to - from) as f64,
+            high_pct: 100.0 * high as f64 / frames.len().max(1) as f64,
+            frozen_pct: 100.0 * frozen as f64 / (to - from) as f64,
+        }
+    }
+}
+
+/// `(heard percent, longest silence ms, 95th percentile delay ms)` of the frames `spoken`, a
+/// frame every 20 ms, given when each first arrived.
+/// Share of frames that arrived within `deadline_us` of being spoken.
+pub fn within(spoken: &[(u32, u64)], arrived: &HashMap<u32, u64>, deadline_us: u64) -> f64 {
+    let soon = spoken
+        .iter()
+        .filter(|(n, at)| arrived.get(n).is_some_and(|a| a - at <= deadline_us))
+        .count();
+    100.0 * soon as f64 / spoken.len().max(1) as f64
+}
+
+pub fn voice(spoken: &[(u32, u64)], arrived: &HashMap<u32, u64>) -> (f64, u64, u64) {
+    let (mut heard, mut silence, mut longest) = (0usize, 0u64, 0u64);
+    let mut delays = Vec::new();
+    for &(n, at) in spoken {
+        let delay = arrived.get(&n).map(|a| a.saturating_sub(at));
+        delays.extend(delay);
+        if delay.is_some_and(|d| d <= PLAYOUT_US) {
+            heard += 1;
+            silence = 0;
+        } else {
+            silence += 20;
+            longest = longest.max(silence);
+        }
+    }
+    delays.sort_unstable();
+    let p95 = delays.get(delays.len() * 95 / 100).copied().unwrap_or(0);
+    (
+        100.0 * heard as f64 / spoken.len().max(1) as f64,
+        longest,
+        p95 / 1_000,
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Score {
+    pub heard_pct: f64,
+    /// Heard with a playout delay of 300 ms, which a browser's own buffer can reach.
+    pub soon_pct: f64,
+    pub silence_ms: u64,
+    pub p95_ms: u64,
+    /// `None` where the speaker is on the bad network: only voice is published then.
+    pub camera: Option<Video>,
+    pub screen: Option<Video>,
+    /// Mean of the server's estimate of the listener's downlink, and of its ratio to the link's
+    /// rate where the link has one.
+    pub estimate_kbps: Option<f64>,
+    pub estimate_ratio: Option<f64>,
+    pub resent_pct: f64,
+    pub redundant_pct: f64,
+    pub needless_pct: f64,
+    /// From the network returning (or changing) to voice heard again.
+    pub back_ms: Option<u64>,
+    /// Two different things sent under one sequence number: always a bug.
+    pub conflicts: usize,
+    /// Packets the server asked the speaker to send again, and the share of those requests that
+    /// came before an answer to the one before could have.
+    pub requests_per_s: f64,
+    pub requests_early_pct: f64,
+}
+
+pub const CSV_HEADER: &str = "side,profile,seeds,heard_pct,silence_ms,p95_ms,cam_fps,cam_high_pct,\
+cam_frozen_pct,screen_fps,screen_frozen_pct,estimate_kbps,estimate_ratio,resent_pct,\
+redundant_pct,needless_pct,back_ms,conflicts";
+
+pub fn table_header() -> String {
+    format!(
+        "{:4} {:12} {:>6} {:>7} {:>6} | {:>6} {:>5} {:>6} {:>6} {:>6} | {:>6} {:>5} | {:>6} {:>6} {:>6} | {:>6}",
+        "side",
+        "profile",
+        "heard%",
+        "silence",
+        "p95ms",
+        "camfps",
+        "high%",
+        "camfrz",
+        "scrfps",
+        "scrfrz",
+        "estkbps",
+        "/cap",
+        "resnt%",
+        "redun%",
+        "needl%",
+        "backms"
+    )
+}
+
+impl Score {
+    pub fn mean(runs: &[Score]) -> Score {
+        let n = runs.len().max(1) as f64;
+        let mean = |f: fn(&Score) -> f64| runs.iter().map(f).sum::<f64>() / n;
+        let present = |f: fn(&Score) -> Option<f64>| {
+            let all: Vec<f64> = runs.iter().filter_map(f).collect();
+            (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64)
+        };
+        let video = |f: fn(&Score) -> Option<Video>| {
+            let all: Vec<Video> = runs.iter().filter_map(f).collect();
+            let sum = |g: fn(&Video) -> f64| all.iter().map(g).sum::<f64>() / all.len() as f64;
+            (!all.is_empty()).then(|| Video {
+                fps: sum(|v| v.fps),
+                high_pct: sum(|v| v.high_pct),
+                frozen_pct: sum(|v| v.frozen_pct),
+            })
+        };
+        Score {
+            heard_pct: mean(|r| r.heard_pct),
+            soon_pct: mean(|r| r.soon_pct),
+            silence_ms: runs.iter().map(|r| r.silence_ms).max().unwrap_or(0),
+            p95_ms: (mean(|r| r.p95_ms as f64)) as u64,
+            camera: video(|r| r.camera),
+            screen: video(|r| r.screen),
+            estimate_kbps: present(|r| r.estimate_kbps),
+            estimate_ratio: present(|r| r.estimate_ratio),
+            resent_pct: mean(|r| r.resent_pct),
+            redundant_pct: mean(|r| r.redundant_pct),
+            needless_pct: mean(|r| r.needless_pct),
+            back_ms: runs.iter().filter_map(|r| r.back_ms).max(),
+            conflicts: runs.iter().map(|r| r.conflicts).sum(),
+            requests_per_s: mean(|r| r.requests_per_s),
+            requests_early_pct: mean(|r| r.requests_early_pct),
+        }
+    }
+
+    /// The columns that may be missing: camera and screen (three and two), estimate, its ratio
+    /// and the return time.
+    fn columns(&self) -> ([String; 5], [String; 3]) {
+        let number = |value: Option<f64>, places: usize| {
+            value.map_or("-".into(), |v| format!("{v:.places$}"))
+        };
+        (
+            [
+                number(self.camera.map(|v| v.fps), 1),
+                number(self.camera.map(|v| v.high_pct), 0),
+                number(self.camera.map(|v| v.frozen_pct), 1),
+                number(self.screen.map(|v| v.fps), 1),
+                number(self.screen.map(|v| v.frozen_pct), 1),
+            ],
+            [
+                number(self.estimate_kbps, 0),
+                number(self.estimate_ratio, 2),
+                self.back_ms.map_or("-".into(), |ms| ms.to_string()),
+            ],
+        )
+    }
+
+    pub fn table_row(&self, side: &str, profile: &str) -> String {
+        let ([cam, high, cam_frozen, screen, screen_frozen], [estimate, ratio, back]) =
+            self.columns();
+        format!(
+            "{side:4} {profile:12} {:6.1} {:7} {:6} | {cam:>6} {high:>5} {cam_frozen:>6} {screen:>6} {screen_frozen:>6} | {estimate:>7} {ratio:>5} | {:6.1} {:6.1} {:6.1} | {back:>6}",
+            self.heard_pct,
+            self.silence_ms,
+            self.p95_ms,
+            self.resent_pct,
+            self.redundant_pct,
+            self.needless_pct,
+        )
+    }
+
+    pub fn csv(&self, side: &str, profile: &str, seeds: u64) -> String {
+        let ([cam, high, cam_frozen, screen, screen_frozen], [estimate, ratio, back]) =
+            self.columns();
+        format!(
+            "{side},{profile},{seeds},{:.2},{},{},{cam},{high},{cam_frozen},{screen},{screen_frozen},{estimate},{ratio},{:.2},{:.2},{:.2},{back},{}",
+            self.heard_pct,
+            self.silence_ms,
+            self.p95_ms,
+            self.resent_pct,
+            self.redundant_pct,
+            self.needless_pct,
+            self.conflicts,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_is_needless_only_if_the_data_came_some_other_way() {
+        let unit = Unit::Voice;
+        let mut ledger = Ledger::default();
+        // 1 arrives and so does a copy of it; 2 is lost and its first copy saves it, a second
+        // is spare; 3 is lost with every repair; 4 is late, after its resend.
+        for n in 1..=4 {
+            ledger.sent.push((unit(n), 100, Kind::Media));
+        }
+        ledger.sent.push((unit(1), 10, Kind::Copy));
+        ledger.sent.push((unit(2), 10, Kind::Copy));
+        ledger.sent.push((unit(2), 10, Kind::Copy));
+        ledger.sent.push((unit(3), 100, Kind::Resend));
+        ledger.sent.push((unit(4), 100, Kind::Resend));
+        ledger.arrived = vec![
+            (unit(1), Kind::Media),
+            (unit(1), Kind::Copy),
+            (unit(2), Kind::Copy),
+            (unit(4), Kind::Resend),
+            (unit(4), Kind::Media),
+        ];
+        let (resent, redundant, needless) = ledger.overhead();
+        assert_eq!((resent, redundant, needless), (50.0, 7.5, 30.0));
+    }
+
+    #[test]
+    fn silence_and_lateness_are_counted_in_frames() {
+        let spoken: Vec<(u32, u64)> = (0..100).map(|n| (n, u64::from(n) * 20_000)).collect();
+        // Frames 10..15 never come, 20..22 come too late to be played.
+        let arrived = spoken
+            .iter()
+            .filter(|(n, _)| !(10..15).contains(n))
+            .map(|&(n, at)| {
+                let late = (20..22).contains(&n);
+                (n, at + if late { PLAYOUT_US + 1 } else { 80_000 })
+            })
+            .collect();
+        assert_eq!(voice(&spoken, &arrived), (93.0, 100, 80));
+    }
+
+    #[test]
+    fn a_picture_that_stands_is_frozen() {
+        // Ten frames a second for 10 s, with nothing from 4 s to 6 s.
+        let shown: Vec<(u64, u8, u8)> = (0..100u64)
+            .filter(|n| !(40..60).contains(n))
+            .map(|n| (n * 100_000, 1, 2))
+            .collect();
+        let video = Video::new(&shown, 1, 0, 10_000_000);
+        assert_eq!((video.fps, video.high_pct), (8.0, 100.0));
+        assert!(
+            (video.frozen_pct - 21.0).abs() < 0.01,
+            "{}",
+            video.frozen_pct
+        );
+    }
+}

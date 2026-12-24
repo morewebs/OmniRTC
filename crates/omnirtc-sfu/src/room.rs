@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use omnirtc_core::allocator::{Layer, Priority, Source};
 use omnirtc_core::path::{KEEPALIVE, is_binding_success, parse_binding_request};
 use omnirtc_core::red::{self, Frame};
+use omnirtc_core::request::Arrived;
 use omnirtc_core::video::{VideoInfo, parse_h264, parse_vp8, rewrite_vp8};
 use str0m::format::{Codec, PayloadParams};
 use str0m::media::{MediaKind, Mid};
@@ -18,7 +19,9 @@ use str0m::{Event as RtcEvent, IceConnectionState, Input, Output};
 
 use crate::forward::Incoming;
 use crate::meter::{LayerMeter, Speakers};
-use crate::peer::{Path, Peer, PeerMetrics, Publication, Queued, protocol_code};
+use crate::peer::{
+    Path, Peer, PeerMetrics, Publication, Queued, RECENT, RED_PT, Recent, protocol_code,
+};
 use crate::{Error, Event, Permissions, Result, TrackKind};
 
 /// A datagram to put on the network.
@@ -39,6 +42,9 @@ pub(crate) struct Out {
 /// Silence after which a connected peer gets a keepalive, so it can tell a quiet room from a
 /// dead path.
 const KEEPALIVE_AFTER: Duration = Duration::from_millis(100);
+/// Every attempt made during an outage leaves pairs that keep checking for a long time after, so
+/// all of them have to be remembered: a forgotten one would look like a new start.
+const SEEN_UFRAGS: usize = 128;
 const ALLOCATE_EVERY: Duration = Duration::from_millis(200);
 const SPEAKERS_EVERY: Duration = Duration::from_millis(300);
 /// The speaker stays favoured this long after falling silent.
@@ -54,6 +60,9 @@ fn rank(rid: Option<&str>) -> u8 {
     }
 }
 
+/// A path heard from this recently still works, whatever the peer is checking besides it.
+const PATH_ALIVE: Duration = Duration::from_millis(200);
+
 pub struct Room {
     peers: HashMap<String, Peer>,
     permissions: HashMap<String, Permissions>,
@@ -62,6 +71,9 @@ pub struct Room {
     local_tcp: Option<SocketAddr>,
     /// Whether cameras may be paused to protect voice and screen share on a weak link.
     pause_cameras: bool,
+    /// Emergency repair, asked for this room and for every room of the server.
+    pub(crate) emergency: bool,
+    pub(crate) emergency_everywhere: bool,
     generation: u64,
     changed: bool,
     last_allocation: Option<Instant>,
@@ -78,6 +90,8 @@ impl Room {
             local_udp,
             local_tcp,
             pause_cameras,
+            emergency: false,
+            emergency_everywhere: false,
             generation: 0,
             changed: false,
             last_allocation: None,
@@ -87,11 +101,25 @@ impl Room {
     }
 
     /// Returns the username fragment that routes this peer's first packets.
-    pub fn add_peer(&mut self, id: &str, permissions: Permissions, spotlight: bool, now: Instant) -> Result<String> {
+    pub fn add_peer(
+        &mut self,
+        id: &str,
+        permissions: Permissions,
+        spotlight: bool,
+        now: Instant,
+    ) -> Result<String> {
         self.permissions.insert(id.to_string(), permissions);
         self.generation += 1;
-        let mut peer = Peer::new(self.generation, spotlight, self.local_udp, self.local_tcp, now)?;
+        let mut peer = Peer::new(
+            self.generation,
+            spotlight,
+            self.local_udp,
+            self.local_tcp,
+            now,
+        )?;
         let ufrag = peer.local_ufrag();
+        peer.requests
+            .set_emergency(self.emergency || self.emergency_everywhere);
         self.peers.insert(id.to_string(), peer);
         self.changed = true;
         Ok(ufrag)
@@ -112,7 +140,9 @@ impl Room {
     }
 
     pub fn all_metrics(&self) -> impl Iterator<Item = (&String, PeerMetrics)> {
-        self.peers.iter().map(|(id, peer)| (id, peer.metrics.clone()))
+        self.peers
+            .iter()
+            .map(|(id, peer)| (id, peer.metrics.clone()))
     }
 
     pub fn set_permissions(&mut self, id: &str, permissions: Permissions) {
@@ -126,8 +156,39 @@ impl Room {
         }
     }
 
+    /// Spend more on repair, for links losing a quarter of everything and more. Off at first;
+    /// takes effect with the next packet, without renegotiating anything.
+    pub fn set_emergency_repair(&mut self, on: bool) {
+        self.emergency = on;
+        self.apply_emergency();
+    }
+
+    pub(crate) fn apply_emergency(&mut self) {
+        let on = self.emergency || self.emergency_everywhere;
+        for peer in self.peers.values_mut() {
+            peer.requests.set_emergency(on);
+        }
+    }
+
+    /// What the peer's connection has sent and received since the last call.
+    #[cfg(test)]
+    pub(crate) fn tap(&mut self, id: &str) -> Vec<crate::proving::Tapped> {
+        self.peers
+            .get_mut(id)
+            .map(|peer| std::mem::take(&mut peer.tap))
+            .unwrap_or_default()
+    }
+
+    /// What the peer's downlink is believed to carry right now.
+    #[cfg(test)]
+    pub(crate) fn estimate(&self, id: &str) -> u64 {
+        self.peers.get(id).map_or(0, |peer| peer.bwe.estimate_bps())
+    }
+
     fn peer(&mut self, id: &str) -> Result<&mut Peer> {
-        self.peers.get_mut(id).ok_or_else(|| Error::NotFound(format!("media peer {id} not found")))
+        self.peers
+            .get_mut(id)
+            .ok_or_else(|| Error::NotFound(format!("media peer {id} not found")))
     }
 
     pub fn accept_offer(&mut self, id: &str, sdp: &str) -> Result<String> {
@@ -138,7 +199,9 @@ impl Room {
     pub fn subscribe(&mut self, id: &str) -> Result<()> {
         let peer = self.peer(id)?;
         if !peer.offer_accepted {
-            return Err(Error::Media("negotiate the initial media connection first".into()));
+            return Err(Error::Media(
+                "negotiate the initial media connection first".into(),
+            ));
         }
         peer.ready = true;
         self.changed = true;
@@ -149,7 +212,11 @@ impl Room {
         let added = self.peer(id)?.accept_answer(sdp)?;
         self.changed = true;
         for (publisher, generation, mid) in added {
-            if let Some(publisher) = self.peers.get_mut(&publisher).filter(|p| p.generation == generation) {
+            if let Some(publisher) = self
+                .peers
+                .get_mut(&publisher)
+                .filter(|p| p.generation == generation)
+            {
                 publisher.request_keyframe(mid, 0, now);
             }
         }
@@ -157,9 +224,13 @@ impl Room {
     }
 
     /// The signalling connection to this peer was replaced while its media kept running:
-    /// repeat whatever it may have missed. `false` if there is no usable peer to keep.
-    pub fn resume(&mut self, id: &str) -> Option<Option<Event>> {
-        let peer = self.peers.get_mut(id).filter(|peer| peer.offer_accepted)?;
+    /// repeat whatever it may have missed. `None` if there is no usable peer to keep, or if it
+    /// belongs to another connection (`ufrag`) of the same participant, such as a second device.
+    pub fn resume(&mut self, id: &str, ufrag: &str) -> Option<Option<Event>> {
+        let peer = self
+            .peers
+            .get_mut(id)
+            .filter(|peer| peer.offer_accepted && peer.first_ufrag.as_deref() == Some(ufrag))?;
         Some(peer.resend_offer(id, None))
     }
 
@@ -175,6 +246,7 @@ impl Room {
 
     /// Feed one datagram from `id`. Returns whether it was a connectivity check that verified,
     /// which makes its source address this peer's.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn receive(
         &mut self,
         id: &str,
@@ -188,22 +260,32 @@ impl Room {
         let Some(peer) = self.peers.get_mut(id).filter(|peer| peer.offer_accepted) else {
             return Ok(false);
         };
+        if peer.path.current() == Some((protocol_code(protocol), source)) {
+            peer.path_heard = now;
+        }
         // A check under a new username fragment is the peer on a new network.
         let check = parse_binding_request(payload);
         let replaced = check
             .as_ref()
-            .filter(|check| peer.remote_ufrag().is_some_and(|known| known != check.remote_ufrag))
+            .filter(|check| {
+                peer.remote_ufrag()
+                    .is_some_and(|known| known != check.remote_ufrag)
+            })
             .and_then(|check| peer.set_remote_ufrag(check.remote_ufrag));
         let receive = Receive::new(protocol, source, destination, payload)
             .map_err(|e| Error::Media(format!("invalid packet: {e}")))?;
         let input = Input::Receive(now, receive);
-        if !peer.rtc.accepts(&input) {
+        // Only checks are put to str0m. Other packets are here because their address passed one;
+        // str0m would refuse those from any pair but the one it happened to nominate first.
+        if check.is_some() && !peer.rtc.accepts(&input) {
             if let Some(old) = replaced {
                 peer.set_remote_ufrag(&old);
             }
             return Ok(false);
         }
-        peer.rtc.handle_input(input).map_err(|e| Error::Media(format!("str0m input failed: {e}")))?;
+        peer.rtc
+            .handle_input(input)
+            .map_err(|e| Error::Media(format!("str0m input failed: {e}")))?;
         let first = out.datagrams.len();
         self.drive(vec![id.to_string()], now, out);
         let Some(check) = check else { return Ok(false) };
@@ -212,7 +294,36 @@ impl Room {
             .any(|d| d.destination == source && is_binding_success(&d.payload));
         if let Some(peer) = self.peers.get_mut(id) {
             if verified {
-                peer.path.verified((protocol_code(protocol), source), check.use_candidate);
+                // Checks of the generation before keep coming after a restart; only a
+                // fragment never seen means the client started over.
+                if !peer.ufrags.iter().any(|seen| seen == check.remote_ufrag) {
+                    // Not over TCP: it delivers, late, the checks of every attempt made while
+                    // the network was gone.
+                    if !peer.ufrags.is_empty() && protocol == Protocol::Udp {
+                        peer.path.restarted();
+                    }
+                    peer.ufrags.push_back(check.remote_ufrag.to_string());
+                    if peer.ufrags.len() > SEEN_UFRAGS {
+                        peer.ufrags.pop_front();
+                    }
+                }
+                let before = peer.path.current();
+                let alive = now.saturating_duration_since(peer.path_heard) < PATH_ALIVE;
+                let checked = (protocol_code(protocol), source);
+                // What an earlier attempt still sends says nothing about where the peer is now.
+                let newest = peer
+                    .ufrags
+                    .back()
+                    .is_some_and(|last| last == check.remote_ufrag);
+                if newest || check.use_candidate {
+                    peer.path.verified(checked, check.use_candidate, alive);
+                }
+                if peer.path.current() != before {
+                    peer.path_heard = now;
+                    if before.is_some() {
+                        peer.bwe.path_changed();
+                    }
+                }
             } else if let Some(old) = replaced {
                 peer.set_remote_ufrag(&old);
             }
@@ -222,7 +333,10 @@ impl Room {
 
     /// Advance time: timers, paced packets, layer allocation, new offers.
     pub(crate) fn tick(&mut self, now: Instant, out: &mut Out) {
-        if self.last_allocation.is_none_or(|at| now.duration_since(at) >= ALLOCATE_EVERY) {
+        if self
+            .last_allocation
+            .is_none_or(|at| now.duration_since(at) >= ALLOCATE_EVERY)
+        {
             self.last_allocation = Some(now);
             self.allocate(now);
         }
@@ -235,16 +349,22 @@ impl Room {
             if let Some(offer) = peer.resend_offer(id, Some(now)) {
                 out.events.push(offer);
             }
-            if !peer.pacer.is_empty() || now >= peer.next_timeout {
+            // Here, where everything that has arrived is accounted for, not between packets.
+            let asked = peer.ask_for_resends(now);
+            if asked || !peer.pacer.is_empty() || now >= peer.next_timeout {
                 due.push(id.clone());
             }
             if peer.connected
                 && now.saturating_duration_since(peer.last_sent) >= KEEPALIVE_AFTER
-                && let Some((0, addr)) = peer.path.current()
+                && let Some((code, addr)) = peer.path.current()
             {
                 peer.last_sent = now;
                 out.datagrams.push(Datagram {
-                    protocol: Protocol::Udp,
+                    protocol: if code == 0 {
+                        Protocol::Udp
+                    } else {
+                        Protocol::Tcp
+                    },
                     source: self.local_udp,
                     destination: addr,
                     payload: KEEPALIVE.to_vec(),
@@ -280,7 +400,12 @@ impl Room {
             .peers
             .iter()
             .flat_map(|(id, peer)| {
-                peer.inbound.iter().map(move |(&mid, &kind)| ((id.clone(), peer.generation, mid), kind))
+                peer.inbound
+                    .iter()
+                    .filter(|&(mid, &kind)| {
+                        kind != TrackKind::Screen || peer.screens_live.contains(mid)
+                    })
+                    .map(move |(&mid, &kind)| ((id.clone(), peer.generation, mid), kind))
             })
             .collect();
         for (id, peer) in &mut self.peers {
@@ -293,7 +418,9 @@ impl Room {
 
     /// Release queued video at the rate this subscriber's link carries.
     fn pace(&mut self, id: &str, now: Instant) {
-        let Some(peer) = self.peers.get_mut(id) else { return };
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
         if peer.pacer.is_empty() {
             return;
         }
@@ -335,7 +462,11 @@ impl Room {
                 Ok(Output::Transmit(t)) => {
                     let payload = t.contents.to_vec();
                     let path = peer.path.current().map(|(code, addr)| Path {
-                        protocol: if code == 0 { Protocol::Udp } else { Protocol::Tcp },
+                        protocol: if code == 0 {
+                            Protocol::Udp
+                        } else {
+                            Protocol::Tcp
+                        },
                         addr,
                     });
                     // Answers to checks go where the check came from; everything else goes to
@@ -346,12 +477,19 @@ impl Room {
                         _ => (t.proto, t.destination),
                     };
                     peer.last_sent = now;
-                    out.datagrams.push(Datagram { protocol, source: t.source, destination, payload });
+                    out.datagrams.push(Datagram {
+                        protocol,
+                        source: t.source,
+                        destination,
+                        payload,
+                    });
                 }
                 Ok(Output::Event(event)) => match event {
                     RtcEvent::IceConnectionStateChange(state) => {
-                        peer.connected =
-                            matches!(state, IceConnectionState::Connected | IceConnectionState::Completed);
+                        peer.connected = matches!(
+                            state,
+                            IceConnectionState::Connected | IceConnectionState::Completed
+                        );
                         peer.metrics.ice_state = match state {
                             IceConnectionState::New => "new",
                             IceConnectionState::Checking => "checking",
@@ -373,6 +511,9 @@ impl Room {
                     }
                     RtcEvent::RawPacket(raw) => match *raw {
                         RawPacket::RtpTx(header, bytes) => {
+                            #[cfg(test)]
+                            peer.tap
+                                .push(crate::proving::Tapped::new(true, &header, &bytes));
                             if let Some(seq) = header.ext_vals.transport_cc {
                                 peer.highest_twcc = omnirtc_core::numbering::extend(
                                     Some(peer.highest_twcc),
@@ -387,36 +528,44 @@ impl Room {
                             let results: Vec<_> = feedback
                                 .into_iter(epoch, peer.highest_twcc.into())
                                 .map(|(seq, _, at)| {
-                                    let arrival = at.map(|at| at.duration_since(epoch).as_micros() as i64);
+                                    let arrival =
+                                        at.map(|at| at.duration_since(epoch).as_micros() as i64);
                                     (*seq as u16, arrival)
                                 })
                                 .collect();
                             peer.bwe.on_feedback(results, now);
                         }
+                        #[cfg(test)]
+                        RawPacket::RtpRx(header, payload) => peer
+                            .tap
+                            .push(crate::proving::Tapped::received(&header, &payload)),
                         _ => {}
                     },
                     RtcEvent::PeerStats(stats) => {
                         peer.totals(stats.timestamp, stats.peer_bytes_rx, stats.peer_bytes_tx);
-                        peer.metrics.loss = [stats.ingress_loss_fraction, stats.egress_loss_fraction]
-                            .into_iter()
-                            .flatten()
-                            .reduce(f32::max);
+                        peer.metrics.loss =
+                            [stats.ingress_loss_fraction, stats.egress_loss_fraction]
+                                .into_iter()
+                                .flatten()
+                                .reduce(f32::max);
                         peer.metrics.rtt_ms = stats.rtt.map(|rtt| rtt.as_millis() as u64);
                         peer.metrics.downlink_estimate_bps = peer.bwe.estimate_bps();
                     }
                     RtcEvent::MediaAdded(media) => {
                         if media.direction.is_receiving() {
-                            let kind = if media.kind == MediaKind::Audio { TrackKind::Audio } else { TrackKind::Camera };
-                            peer.inbound.entry(media.mid).or_insert(kind);
+                            peer.publishes(media.mid, media.kind != MediaKind::Audio);
                             self.changed = true;
                         }
                     }
                     RtcEvent::MediaChanged(change) => {
                         if !change.direction.is_receiving() {
                             self.changed |= peer.inbound.remove(&change.mid).is_some();
-                        } else if let Some(media) = peer.rtc.media(change.mid) {
-                            let kind = if media.kind().is_video() { TrackKind::Camera } else { TrackKind::Audio };
-                            peer.inbound.entry(change.mid).or_insert(kind);
+                        } else if let Some(video) = peer
+                            .rtc
+                            .media(change.mid)
+                            .map(|media| media.kind().is_video())
+                        {
+                            peer.publishes(change.mid, video);
                             self.changed = true;
                         }
                     }
@@ -424,7 +573,9 @@ impl Room {
                         peer.subscriptions
                             .iter()
                             .find(|(_, sub)| sub.mid == request.mid)
-                            .map(|(source, sub)| (source.clone(), sub.forward.current().unwrap_or(0))),
+                            .map(|(source, sub)| {
+                                (source.clone(), sub.forward.current().unwrap_or(0))
+                            }),
                     ),
                     RtcEvent::RtpPacket(packet) => {
                         let stream = peer
@@ -433,7 +584,7 @@ impl Room {
                             .stream_rx(&packet.header.ssrc)
                             .map(|stream| (stream.mid(), stream.rid()));
                         if let Some((mid, rid)) = stream {
-                            let layer = rank(rid.as_ref().map(|rid| &**rid));
+                            let layer = rank(rid.as_deref());
                             peer.rids.insert((mid, layer), rid);
                             let mut packet = packet;
                             packet.header.ext_vals.rid = rid;
@@ -449,7 +600,11 @@ impl Room {
             }
         }
         for ((publisher, generation, mid), layer) in keyframes {
-            if let Some(peer) = self.peers.get_mut(&publisher).filter(|p| p.generation == generation) {
+            if let Some(peer) = self
+                .peers
+                .get_mut(&publisher)
+                .filter(|p| p.generation == generation)
+            {
                 peer.request_keyframe(mid, layer, now);
             }
         }
@@ -466,16 +621,27 @@ impl Room {
         touched: &mut HashSet<String>,
     ) {
         let permissions = self.permissions.get(publisher).copied().unwrap_or_default();
-        let Some(peer) = self.peers.get_mut(publisher) else { return };
-        let Some(&kind) = peer.inbound.get(&mid) else { return };
+        let Some(peer) = self.peers.get_mut(publisher) else {
+            return;
+        };
+        let Some(&kind) = peer.inbound.get(&mid) else {
+            return;
+        };
         // Padding used for probing carries nothing.
         if packet.payload.is_empty() {
             return;
         }
         if !permissions.allows(kind) {
-            if peer.blocked_notice.get(&kind).is_none_or(|at| now.duration_since(*at) > Duration::from_secs(2)) {
+            if peer
+                .blocked_notice
+                .get(&kind)
+                .is_none_or(|at| now.duration_since(*at) > Duration::from_secs(2))
+            {
                 peer.blocked_notice.insert(kind, now);
-                out.events.push(Event::Blocked { peer: publisher.to_string(), kind });
+                out.events.push(Event::Blocked {
+                    peer: publisher.to_string(),
+                    kind,
+                });
             }
             return;
         }
@@ -489,8 +655,16 @@ impl Room {
         else {
             return;
         };
+        // A screen sender exists on every connection; it is offered to others once used.
+        if kind == TrackKind::Screen && peer.screens_live.insert(mid) {
+            self.changed = true;
+        }
         if peer.seen.insert((kind, "in")) {
-            out.events.push(Event::FirstMedia { peer: publisher.to_string(), kind, direction: "in" });
+            out.events.push(Event::FirstMedia {
+                peer: publisher.to_string(),
+                kind,
+                direction: "in",
+            });
         }
         let source = (publisher.to_string(), peer.generation, mid);
         if kind == TrackKind::Audio {
@@ -511,25 +685,43 @@ impl Room {
     ) {
         if let Some(level) = packet.header.ext_vals.audio_level {
             let voice = packet.header.ext_vals.voice_activity.unwrap_or(true);
-            self.speakers.observe(&source.0, level.unsigned_abs().min(127), voice, now);
+            self.speakers
+                .observe(&source.0, level.unsigned_abs().min(127), voice, now);
         }
-        let Some(publisher) = self.peers.get_mut(&source.0) else { return };
+        let Some(publisher) = self.peers.get_mut(&source.0) else {
+            return;
+        };
         publisher.traffic.bytes[0] += packet.payload.len() as u64;
         let seq = *packet.seq_no;
         // Redundant payloads are taken apart here; lost frames are recovered from the copies.
         let frames = if params.spec().codec == Codec::Unknown {
             red::parse(&packet.payload, seq, packet.header.timestamp).unwrap_or_default()
         } else {
-            vec![Frame { seq, timestamp: packet.header.timestamp, data: packet.payload }]
+            vec![Frame {
+                seq,
+                timestamp: packet.header.timestamp,
+                data: packet.payload,
+            }]
         };
         let mut history = publisher.audio.remove(&source.2).unwrap_or_default();
-        let fresh: Vec<Frame> = frames.into_iter().filter(|frame| history.insert(frame.clone())).collect();
+        let fresh: Vec<Frame> = frames
+            .into_iter()
+            .filter(|frame| history.insert(frame.clone()))
+            .collect();
         for (id, listener) in &mut self.peers {
             if *id == source.0 || fresh.is_empty() {
                 continue;
             }
-            let Some(mid) = listener.subscriptions.get(&source).map(|sub| sub.mid) else { continue };
-            let Some(media) = listener.rtc.media(mid).filter(|m| m.direction().is_sending()) else { continue };
+            let Some(mid) = listener.subscriptions.get(&source).map(|sub| sub.mid) else {
+                continue;
+            };
+            let Some(media) = listener
+                .rtc
+                .media(mid)
+                .filter(|m| m.direction().is_sending())
+            else {
+                continue;
+            };
             let accepted = media.remote_pts().to_vec();
             let config = listener.rtc.codec_config();
             let pt_of = |codec: Codec| {
@@ -539,11 +731,19 @@ impl Room {
                     .find(|p| p.spec().codec == codec && accepted.contains(&p.pt()))
                     .map(|p| p.pt())
             };
-            let Some(opus) = pt_of(Codec::Opus) else { continue };
-            let red_pt = pt_of(Codec::Unknown);
-            let copies = red::copies_for(listener.bwe.loss(), listener.bwe.longest_burst(), listener.bwe.congested(now));
+            let Some(opus) = pt_of(Codec::Opus) else {
+                continue;
+            };
+            let red_pt = listener.red_mids.contains(&mid).then(|| RED_PT.into());
+            let copies = red::copies_for(
+                listener.bwe.loss(),
+                listener.bwe.longest_burst(),
+                listener.bwe.congested(now),
+            );
             for frame in &fresh {
-                let Some(sub) = listener.subscriptions.get_mut(&source) else { break };
+                let Some(sub) = listener.subscriptions.get_mut(&source) else {
+                    break;
+                };
                 let (out_seq, timestamp) = sub.forward.audio(frame.seq, frame.timestamp, now);
                 let (pt, payload) = match red_pt {
                     Some(red_pt) => (red_pt, red::build(*opus, frame, &history, copies)),
@@ -561,7 +761,11 @@ impl Room {
                         marker: primary && packet.header.marker,
                         ext: ExtensionValues {
                             audio_level: packet.header.ext_vals.audio_level.filter(|_| primary),
-                            voice_activity: packet.header.ext_vals.voice_activity.filter(|_| primary),
+                            voice_activity: packet
+                                .header
+                                .ext_vals
+                                .voice_activity
+                                .filter(|_| primary),
                             ..ExtensionValues::default()
                         },
                         received_at: packet.timestamp,
@@ -571,7 +775,11 @@ impl Room {
                 );
             }
             if listener.seen.insert((TrackKind::Audio, "out")) {
-                out.events.push(Event::FirstMedia { peer: id.clone(), kind: TrackKind::Audio, direction: "out" });
+                out.events.push(Event::FirstMedia {
+                    peer: id.clone(),
+                    kind: TrackKind::Audio,
+                    direction: "out",
+                });
             }
             touched.insert(id.clone());
         }
@@ -596,26 +804,74 @@ impl Room {
             Codec::Vp8 => parse_vp8(&packet.payload),
             Codec::H264 => parse_h264(&packet.payload),
             // Forwarded as one layer, so there is nothing to wait for.
-            _ => Some(VideoInfo { frame_start: true, keyframe: true, ..VideoInfo::default() }),
+            _ => Some(VideoInfo {
+                frame_start: true,
+                keyframe: true,
+                ..VideoInfo::default()
+            }),
         };
         let Some(info) = info else { return };
-        let layer = rank(packet.header.ext_vals.rid.as_ref().map(|rid| &**rid));
-        let Some(publisher) = self.peers.get_mut(&source.0) else { return };
+        let layer = rank(packet.header.ext_vals.rid.as_deref());
+        let Some(publisher) = self.peers.get_mut(&source.0) else {
+            return;
+        };
         publisher.traffic.bytes[1] += packet.payload.len() as u64;
+        let ssrc = *packet.header.ssrc;
+        publisher.watch_stream(ssrc, source.2, layer);
+        publisher.requests.received(
+            ssrc,
+            Arrived {
+                rank: layer,
+                seq: *packet.seq_no,
+                timestamp: packet.header.timestamp,
+                frame_start: info.frame_start,
+                keyframe: info.keyframe,
+                tid: info.tid,
+                bytes: packet.payload.len(),
+            },
+            now,
+        );
         publisher
             .meters
             .entry((source.2, layer))
             .or_insert_with(|| LayerMeter::new(now))
-            .add(info.tid, packet.payload.len(), now);
-        let incoming =
-            Incoming { rank: layer, seq: *packet.seq_no, timestamp: packet.header.timestamp, info };
+            .add(info.tid, packet.payload.len(), packet.header.timestamp, now);
+        // Kept so that a keyframe whose first packet comes last (reordered or resent) is still
+        // whole for a listener who starts on it.
+        let arrived = Recent {
+            seq: *packet.seq_no,
+            timestamp: packet.header.timestamp,
+            marker: packet.header.marker,
+            info,
+            payload: packet.payload.clone(),
+        };
+        let recent = publisher.recent.entry((source.2, layer)).or_default();
+        recent.push_back(arrived.clone());
+        if recent.len() > RECENT {
+            recent.pop_front();
+        }
+        let mut rest: Vec<Recent> = recent
+            .iter()
+            .filter(|r| r.timestamp == arrived.timestamp && r.seq > arrived.seq)
+            .cloned()
+            .collect();
+        rest.sort_by_key(|r| r.seq);
         let mut wanted = HashSet::new();
         for (id, listener) in &mut self.peers {
             if *id == source.0 {
                 continue;
             }
-            let Some(mid) = listener.subscriptions.get(&source).map(|sub| sub.mid) else { continue };
-            let Some(pt) = listener.rtc.codec_config().match_params(params).map(|p| p.pt()) else { continue };
+            let Some(mid) = listener.subscriptions.get(&source).map(|sub| sub.mid) else {
+                continue;
+            };
+            let Some(pt) = listener
+                .rtc
+                .codec_config()
+                .match_params(params)
+                .map(|p| p.pt())
+            else {
+                continue;
+            };
             if !listener
                 .rtc
                 .media(mid)
@@ -623,35 +879,70 @@ impl Room {
             {
                 continue;
             }
-            let Some(sub) = listener.subscriptions.get_mut(&source) else { continue };
-            let numbered = sub.forward.video(incoming, now);
-            wanted.extend(sub.forward.keyframe_wanted());
-            let Some(numbered) = numbered else { continue };
-            let mut payload = packet.payload.clone();
-            if codec == Codec::Vp8 {
-                rewrite_vp8(&mut payload, &info, numbered.picture_id, numbered.tl0);
-            }
-            listener.pacer.push(
-                usize::from(kind != TrackKind::Screen),
-                payload.len() + 40,
-                Queued {
-                    source: source.clone(),
-                    mid,
-                    pt,
-                    seq: numbered.seq,
-                    timestamp: numbered.timestamp,
-                    marker: packet.header.marker,
-                    ext: ExtensionValues {
-                        video_orientation: packet.header.ext_vals.video_orientation,
-                        ..ExtensionValues::default()
-                    },
-                    received_at: packet.timestamp,
-                    payload,
-                },
-                now,
+            let Some(sub) = listener.subscriptions.get_mut(&source) else {
+                continue;
+            };
+            let before = sub.forward.current();
+            let mut numbered = Vec::new();
+            numbered.extend(
+                sub.forward
+                    .video(
+                        Incoming {
+                            rank: layer,
+                            seq: arrived.seq,
+                            timestamp: arrived.timestamp,
+                            info,
+                        },
+                        now,
+                    )
+                    .map(|out| (out, &arrived)),
             );
+            if before != Some(layer) && sub.forward.current() == Some(layer) {
+                for earlier in &rest {
+                    let incoming = Incoming {
+                        rank: layer,
+                        seq: earlier.seq,
+                        timestamp: earlier.timestamp,
+                        info: earlier.info,
+                    };
+                    numbered.extend(sub.forward.video(incoming, now).map(|out| (out, earlier)));
+                }
+            }
+            wanted.extend(sub.forward.keyframe_wanted());
+            if numbered.is_empty() {
+                continue;
+            }
+            for (out, from) in numbered {
+                let mut payload = from.payload.clone();
+                if codec == Codec::Vp8 {
+                    rewrite_vp8(&mut payload, &from.info, out.picture_id, out.tl0);
+                }
+                listener.pacer.push(
+                    usize::from(kind != TrackKind::Screen),
+                    payload.len() + 40,
+                    Queued {
+                        source: source.clone(),
+                        mid,
+                        pt,
+                        seq: out.seq,
+                        timestamp: out.timestamp,
+                        marker: from.marker,
+                        ext: ExtensionValues {
+                            video_orientation: packet.header.ext_vals.video_orientation,
+                            ..ExtensionValues::default()
+                        },
+                        received_at: packet.timestamp,
+                        payload,
+                    },
+                    now,
+                );
+            }
             if listener.seen.insert((kind, "out")) {
-                out.events.push(Event::FirstMedia { peer: id.clone(), kind, direction: "out" });
+                out.events.push(Event::FirstMedia {
+                    peer: id.clone(),
+                    kind,
+                    direction: "out",
+                });
             }
             touched.insert(id.clone());
         }
@@ -676,14 +967,28 @@ impl Room {
         let mut costs: HashMap<Publication, (bool, Vec<(Layer, u64)>)> = HashMap::new();
         for (id, peer) in &mut self.peers {
             peer.meters.retain(|_, meter| meter.alive(now));
+            let heavy_loss = peer.requests.heavy_loss(now);
             for &mid in peer.inbound.keys() {
                 let mut options = Vec::new();
+                let newest = (0..3)
+                    .filter_map(|spatial| peer.meters.get(&(mid, spatial)))
+                    .map(LayerMeter::last)
+                    .max();
                 for spatial in 0..3 {
-                    if let Some(meter) = peer.meters.get(&(mid, spatial)) {
+                    if let Some(meter) = peer.meters.get(&(mid, spatial))
+                        && newest.is_some_and(|newest| meter.flows(newest))
+                    {
                         options.extend(
-                            meter.costs().into_iter().map(|(temporal, bps)| (Layer { spatial, temporal }, bps * 21 / 20)),
+                            meter.costs().into_iter().map(|(temporal, bps)| {
+                                (Layer { spatial, temporal }, bps * 21 / 20)
+                            }),
                         );
                     }
+                }
+                // A large picture is many packets a frame: at heavy loss on the way up only
+                // the smallest layer comes through whole often enough.
+                if heavy_loss && let Some(smallest) = options.first().map(|o| o.0.spatial) {
+                    options.retain(|o| o.0.spatial == smallest);
                 }
                 if !options.is_empty() {
                     let favoured = peer.spotlight || speaker.as_deref() == Some(id);
@@ -704,16 +1009,26 @@ impl Room {
                         _ if *favoured => Priority::Speaker,
                         _ => Priority::Camera,
                     };
-                    Some(Source { key: source.clone(), priority, options: options.clone() })
+                    Some(Source {
+                        key: source.clone(),
+                        priority,
+                        options: options.clone(),
+                    })
                 })
                 .collect();
             // Leave room for voice (with its copies) and for resending what gets lost.
-            let video = (listener.bwe.estimate_bps() as f32 * 0.9 / (1.0 + listener.bwe.loss())) as u64;
+            let video =
+                (listener.bwe.estimate_bps() as f32 * 0.9 / (1.0 + listener.bwe.loss())) as u64;
             let budget = video.saturating_sub(listener.metrics.audio_out_bps);
             for (source, mut layer) in listener.allocator.allocate(&sources, budget, now) {
-                let Some(sub) = listener.subscriptions.get_mut(&source) else { continue };
+                let Some(sub) = listener.subscriptions.get_mut(&source) else {
+                    continue;
+                };
                 if layer.is_none() && !self.pause_cameras {
-                    layer = sources.iter().find(|s| s.key == source).map(|s| s.options[0].0);
+                    layer = sources
+                        .iter()
+                        .find(|s| s.key == source)
+                        .map(|s| s.options[0].0);
                 }
                 sub.forward.set_want(layer);
                 if let Some(wanted) = sub.forward.keyframe_wanted() {
@@ -722,20 +1037,57 @@ impl Room {
             }
         }
         for ((publisher, generation, mid), layer) in keyframes {
-            if let Some(peer) = self.peers.get_mut(&publisher).filter(|p| p.generation == generation) {
+            if let Some(peer) = self
+                .peers
+                .get_mut(&publisher)
+                .filter(|p| p.generation == generation)
+            {
                 peer.request_keyframe(mid, layer, now);
             }
+        }
+        self.mark_unwatched();
+    }
+
+    /// Which published layers nobody takes or waits for.
+    fn mark_unwatched(&mut self) {
+        let watched: HashSet<(Publication, u8)> = self
+            .peers
+            .values()
+            .flat_map(|peer| &peer.subscriptions)
+            .flat_map(|(source, sub)| {
+                [sub.forward.current(), sub.forward.keyframe_wanted()]
+                    .into_iter()
+                    .flatten()
+                    .map(move |rank| (source.clone(), rank))
+            })
+            .collect();
+        for (id, peer) in &mut self.peers {
+            peer.unwatched = peer
+                .video_streams
+                .values()
+                .filter(|&&(mid, rank)| {
+                    !watched.contains(&((id.clone(), peer.generation, mid), rank))
+                })
+                .copied()
+                .collect();
         }
     }
 
     fn report_speakers(&mut self, now: Instant, out: &mut Out) {
-        if self.last_speakers.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < SPEAKERS_EVERY) {
+        if self
+            .last_speakers
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at) < SPEAKERS_EVERY)
+        {
             return;
         }
         let speakers = self.speakers.current(now);
         let mut names: Vec<String> = speakers.iter().map(|s| s.peer.clone()).collect();
         names.sort();
-        let changed = self.last_speakers.as_ref().map_or(!names.is_empty(), |(_, before)| *before != names);
+        let changed = self
+            .last_speakers
+            .as_ref()
+            .map_or(!names.is_empty(), |(_, before)| *before != names);
         self.last_speakers = Some((now, names));
         if changed {
             out.events.push(Event::ActiveSpeakers { speakers });

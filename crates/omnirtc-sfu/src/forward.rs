@@ -23,7 +23,10 @@ impl Clock {
 
     fn map(&mut self, input: u32, now: Instant) -> u32 {
         let out = input.wrapping_add(self.offset);
-        if self.last.is_none_or(|(last, _)| out.wrapping_sub(last) < u32::MAX / 2) {
+        if self
+            .last
+            .is_none_or(|(last, _)| out.wrapping_sub(last) < u32::MAX / 2)
+        {
             self.last = Some((out, now));
         }
         out
@@ -66,7 +69,10 @@ impl Default for Forward {
     fn default() -> Self {
         Forward {
             // Before the first allocation: the smallest layer, which is safe on any link.
-            want: Some(Layer { spatial: 0, temporal: 2 }),
+            want: Some(Layer {
+                spatial: 0,
+                temporal: 2,
+            }),
             current: None,
             temporal: 0,
             numbers: Numbering::default(),
@@ -89,7 +95,9 @@ impl Forward {
 
     /// The layer a keyframe is needed on before what is wanted can start.
     pub fn keyframe_wanted(&self) -> Option<u8> {
-        self.want.filter(|want| self.current != Some(want.spatial)).map(|want| want.spatial)
+        self.want
+            .filter(|want| self.current != Some(want.spatial))
+            .map(|want| want.spatial)
     }
 
     pub fn current(&self) -> Option<u8> {
@@ -126,7 +134,8 @@ impl Forward {
             self.last_picture = None;
             self.last_base = None;
             if let Some((_, value, wide)) = info.picture_id {
-                self.pictures.resync(extend(None, value.into(), if wide { 15 } else { 7 }));
+                self.pictures
+                    .resync(extend(None, value.into(), if wide { 15 } else { 7 }));
             }
             if let Some((_, value)) = info.tl0 {
                 self.base_pictures.resync(extend(None, value.into(), 8));
@@ -165,7 +174,9 @@ impl Forward {
         Some(Outgoing {
             seq,
             timestamp: self.clock.map(packet.timestamp, now),
-            picture_id: picture.and_then(|p| self.pictures.map(p)).map(|p| (p % 32_768) as u16),
+            picture_id: picture
+                .and_then(|p| self.pictures.map(p))
+                .map(|p| (p % 32_768) as u16),
             tl0: base.map(|b| b as u8),
         })
     }
@@ -178,9 +189,21 @@ mod tests {
     use std::time::Duration;
 
     fn packet(rank: u8, seq: u64, picture: u16, keyframe: bool, tid: u8) -> Incoming {
-        let mut payload = vec![0x90, 0xe0, 0x80 | (picture >> 8) as u8, picture as u8, 5, (tid << 6) | 0x20];
+        let mut payload = vec![
+            0x90,
+            0xe0,
+            0x80 | (picture >> 8) as u8,
+            picture as u8,
+            5,
+            (tid << 6) | 0x20,
+        ];
         payload.push(u8::from(!keyframe));
-        Incoming { rank, seq, timestamp: seq as u32 * 3_000, info: parse_vp8(&payload).unwrap() }
+        Incoming {
+            rank,
+            seq,
+            timestamp: seq as u32 * 3_000,
+            info: parse_vp8(&payload).unwrap(),
+        }
     }
 
     #[test]
@@ -192,13 +215,18 @@ mod tests {
         let first = forward.video(packet(0, 11, 101, true, 0), now).unwrap();
         let second = forward.video(packet(0, 12, 102, false, 0), now).unwrap();
         assert_eq!(second.seq, first.seq + 1);
-        forward.set_want(Some(Layer { spatial: 1, temporal: 2 }));
+        forward.set_want(Some(Layer {
+            spatial: 1,
+            temporal: 2,
+        }));
         // The old layer keeps flowing until the new one has a keyframe.
         let later = now + Duration::from_millis(33);
         assert_eq!(forward.video(packet(1, 500, 7_000, false, 0), later), None);
         assert_eq!(forward.keyframe_wanted(), Some(1));
         let third = forward.video(packet(0, 13, 103, false, 0), later).unwrap();
-        let switched = forward.video(packet(1, 501, 7_001, true, 0), later).unwrap();
+        let switched = forward
+            .video(packet(1, 501, 7_001, true, 0), later)
+            .unwrap();
         assert_eq!(switched.seq, third.seq + 1);
         assert_eq!(switched.picture_id.unwrap(), third.picture_id.unwrap() + 1);
         assert!(switched.timestamp > third.timestamp);
@@ -213,10 +241,19 @@ mod tests {
         let third = forward.video(packet(0, 3, 3, false, 0), now).unwrap();
         assert_eq!(third.seq, first.seq + 2);
         let second = forward.video(packet(0, 2, 2, false, 0), now).unwrap();
-        assert_eq!((second.seq, second.picture_id), (first.seq + 1, first.picture_id.map(|p| p + 1)));
-        forward.set_want(Some(Layer { spatial: 0, temporal: 0 }));
+        assert_eq!(
+            (second.seq, second.picture_id),
+            (first.seq + 1, first.picture_id.map(|p| p + 1))
+        );
+        forward.set_want(Some(Layer {
+            spatial: 0,
+            temporal: 0,
+        }));
         assert_eq!(forward.video(packet(0, 4, 4, false, 2), now), None);
         let base = forward.video(packet(0, 5, 5, false, 0), now).unwrap();
-        assert_eq!((base.seq, base.picture_id), (third.seq + 1, third.picture_id.map(|p| p + 1)));
+        assert_eq!(
+            (base.seq, base.picture_id),
+            (third.seq + 1, third.picture_id.map(|p| p + 1))
+        );
     }
 }

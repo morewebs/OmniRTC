@@ -3,6 +3,8 @@
 // the frame; ours also rebuilds lost frames. Not cryptography: DTLS/SRTP and TLS do that.
 const MAGIC = 0xf7;
 export const MAX_WINDOW = 48;
+// Chromium breaks on a larger audio payload written by a transform; the RED byte takes one.
+const MAX_PACKET = 999;
 
 const EXP = new Uint8Array(512);
 const LOG = new Uint8Array(256);
@@ -47,8 +49,10 @@ export class Encoder {
     const seq = this.seq;
     this.seq = (this.seq + 1) & 0xffff;
     const past = this.history.slice(-Math.min(window, MAX_WINDOW));
-    const count = past.length ? repairs : 0;
     const width = past.reduce((max, s) => Math.max(max, s.length), 0);
+    // 12 bytes is the most our header and the padding lengths take.
+    const fit = Math.max(0, Math.floor((MAX_PACKET - frame.length - 12) / (width + 2)));
+    const count = past.length ? Math.min(repairs, fit) : 0;
     const extension = new Uint8Array(5 + count * (width + 2));
     extension.set([MAGIC, seq >> 8, seq & 255, past.length, count]);
     let at = 5;
@@ -126,10 +130,18 @@ export class Decoder {
     this.known = new Map(); // unwrapped seq -> symbol
     this.rows = new Map(); // pivot seq -> { c: Map(seq -> coefficient), d: bytes }
     this.newest = null;
+    this.window = 0; // how far back the newest packet's repairs reach
   }
 
   unwrap(seq) {
     return this.newest === null ? seq : this.newest + seqDiff(seq, this.newest & 0xffff);
+  }
+
+  /** A repair seen for this frame may still be solved: packets still to come cover it too. */
+  awaits(seq) {
+    if (this.newest - seq >= this.window) return false;
+    for (const row of this.rows.values()) if (row.c.has(seq)) return true;
+    return false;
   }
 
   /** Returns every frame that became available, as [{ seq, frame, rebuilt }]. */
@@ -141,7 +153,10 @@ export class Decoder {
       this.reset();
       seq = packet.seq;
     }
-    if (this.newest === null || seq > this.newest) this.newest = seq;
+    if (this.newest === null || seq > this.newest) {
+      this.newest = seq;
+      this.window = packet.window;
+    }
     const horizon = this.newest - 2 * MAX_WINDOW;
     for (const k of this.known.keys()) if (k < horizon) this.known.delete(k);
     for (const [k, row] of this.rows) if (Math.min(...row.c.keys()) < horizon) this.rows.delete(k);

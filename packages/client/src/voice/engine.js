@@ -108,6 +108,7 @@ export function createVoice({ openRelay }) {
     }
     if (suspect && now - mediaHeardAt < 300 && now - heard < STALL_MS) suspect = false;
     update();
+    tellRed();
   }, PING_MS);
 
   worker.onmessage = ({ data }) => {
@@ -133,6 +134,15 @@ export function createVoice({ openRelay }) {
     if (!parameters?.encodings?.length) return;
     parameters.encodings[0].maxBitrate = bitrate;
     await carrier.setParameters(parameters).catch(() => {});
+  }
+
+  // Known only once negotiated, and needed where an encoded frame does not name its codec.
+  let redTypes = '';
+  function tellRed() {
+    const types = carrier?.getParameters().codecs?.filter((c) => /\/red$/i.test(c.mimeType)).map((c) => c.payloadType) ?? [];
+    if (String(types) === redTypes) return;
+    redTypes = String(types);
+    worker.postMessage({ type: 'red', types });
   }
 
   connectRelay();

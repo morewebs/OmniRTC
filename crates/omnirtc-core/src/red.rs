@@ -6,6 +6,9 @@ use std::collections::VecDeque;
 /// Frames remembered per publisher: enough to reach back over a 240 ms gap.
 const HISTORY: usize = 32;
 const MAX_BLOCK: usize = 1023;
+/// Copies accepted in one packet. Every one may be forwarded to every listener, so a sender
+/// must not be able to choose the number.
+const MAX_COPIES: usize = 4;
 const MAX_TS_OFFSET: u32 = 16_383;
 /// Timestamp step of a 20 ms Opus frame, used to number the copies in a received payload.
 const FRAME_TICKS: u32 = 960;
@@ -31,6 +34,9 @@ pub fn parse(payload: &[u8], seq: u64, timestamp: u32) -> Option<Vec<Frame>> {
         let offset = (u32::from(rest[0]) << 6) | (u32::from(rest[1]) >> 2);
         let len = (usize::from(rest[1] & 0x03) << 8) | usize::from(rest[2]);
         headers.push((offset, len));
+        if headers.len() > MAX_COPIES {
+            return None;
+        }
         at += 4;
     }
     let count = headers.len() as u64;
@@ -38,6 +44,9 @@ pub fn parse(payload: &[u8], seq: u64, timestamp: u32) -> Option<Vec<Frame>> {
     for (index, (offset, len)) in headers.into_iter().enumerate() {
         let data = payload.get(at..at + len)?.to_vec();
         at += len;
+        if data.is_empty() {
+            continue;
+        }
         frames.push(Frame {
             // Copies are usually the frames just before; a distant one shows in its timestamp.
             seq: seq.saturating_sub((count - index as u64).max(u64::from(offset / FRAME_TICKS))),
@@ -45,22 +54,55 @@ pub fn parse(payload: &[u8], seq: u64, timestamp: u32) -> Option<Vec<Frame>> {
             data,
         });
     }
-    frames.push(Frame { seq, timestamp, data: payload.get(at..)?.to_vec() });
+    frames.push(Frame {
+        seq,
+        timestamp,
+        data: payload.get(at..)?.to_vec(),
+    });
     Some(frames)
+}
+
+/// A packet of the browser voice channel: Opus padding (RFC 6716 3.2.5) that opens with its magic
+/// byte and repairs earlier frames. Copies on top would only make such packets too large.
+fn carries_repair(data: &[u8]) -> bool {
+    let [toc, count, rest @ ..] = data else {
+        return false;
+    };
+    if toc & 3 != 3 || count & 0x40 == 0 {
+        return false;
+    }
+    // The padding length: every 255 stands for 254 and another byte of length.
+    let long = rest.iter().take_while(|byte| **byte == 255).count();
+    let padding = long * 254 + usize::from(rest.get(long).copied().unwrap_or(0));
+    data.len()
+        .checked_sub(padding)
+        .and_then(|start| data.get(start))
+        == Some(&0xF7)
 }
 
 /// `primary` plus the copies of the frames `back` numbers before it, taken from `history`.
 pub fn build(primary_pt: u8, primary: &Frame, history: &History, back: &[u64]) -> Vec<u8> {
+    let back = if carries_repair(&primary.data) {
+        &[]
+    } else {
+        back
+    };
     let mut copies: Vec<&Frame> = back
         .iter()
         .filter_map(|distance| history.get(primary.seq.checked_sub(*distance)?))
         .filter(|frame| {
             let offset = primary.timestamp.wrapping_sub(frame.timestamp);
-            offset <= MAX_TS_OFFSET && offset > 0 && !frame.data.is_empty() && frame.data.len() <= MAX_BLOCK
+            offset <= MAX_TS_OFFSET
+                && offset > 0
+                && !frame.data.is_empty()
+                && !carries_repair(&frame.data)
+                && frame.data.len() <= MAX_BLOCK
         })
         .collect();
     copies.sort_by_key(|frame| frame.seq);
-    let mut out = Vec::with_capacity(1 + primary.data.len() + copies.iter().map(|f| f.data.len() + 4).sum::<usize>());
+    let mut out = Vec::with_capacity(
+        1 + primary.data.len() + copies.iter().map(|f| f.data.len() + 4).sum::<usize>(),
+    );
     for frame in &copies {
         let offset = primary.timestamp.wrapping_sub(frame.timestamp);
         let len = frame.data.len();
@@ -90,7 +132,10 @@ impl History {
     /// Store a frame; `false` if it was already here or is too old to matter.
     pub fn insert(&mut self, frame: Frame) -> bool {
         let newest = self.frames.iter().map(|f| f.seq).max().unwrap_or(0);
-        let repeated = self.frames.iter().any(|f| f.seq == frame.seq || f.timestamp == frame.timestamp);
+        let repeated = self
+            .frames
+            .iter()
+            .any(|f| f.seq == frame.seq || f.timestamp == frame.timestamp);
         if repeated || frame.seq + (HISTORY as u64) <= newest {
             return false;
         }
@@ -125,7 +170,11 @@ mod tests {
     use omnirtc_sim::{Link, LinkConfig};
 
     fn frame(seq: u64) -> Frame {
-        Frame { seq, timestamp: (seq * 960) as u32, data: vec![seq as u8; 80] }
+        Frame {
+            seq,
+            timestamp: (seq * 960) as u32,
+            data: vec![seq as u8; 80],
+        }
     }
 
     #[test]
@@ -137,7 +186,73 @@ mod tests {
         let payload = build(111, &frame(113), &history, &[1, 2]);
         let frames = parse(&payload, 113, 113 * 960).unwrap();
         assert_eq!(frames, vec![frame(111), frame(112), frame(113)]);
-        assert_eq!(parse(&build(111, &frame(113), &history, &[]), 113, 0).unwrap().len(), 1);
+        assert_eq!(
+            parse(&build(111, &frame(113), &history, &[]), 113, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The client's `redundancy` option builds the same bytes (packages/client, voice.test.js).
+    #[test]
+    fn the_client_writes_the_same_bytes() {
+        let small = |seq| Frame {
+            data: vec![0x48, seq as u8],
+            ..frame(seq)
+        };
+        let mut history = History::default();
+        history.insert(small(1));
+        history.insert(small(2));
+        assert_eq!(
+            build(111, &small(3), &history, &[1, 2]),
+            [
+                0xEF, 30, 0, 2, 0xEF, 15, 0, 2, 0x6F, 0x48, 1, 0x48, 2, 0x48, 3
+            ]
+        );
+    }
+
+    #[test]
+    fn a_packet_cannot_multiply_itself() {
+        let block = [0x80 | 111, 1, 0, 0];
+        let mut flood = block.repeat(290);
+        flood.extend([111, 9]);
+        assert_eq!(parse(&flood, 5_000, 9_000_000), None);
+        // Empty copies are not frames.
+        let mut few = block.repeat(3);
+        few.extend([111, 9]);
+        assert_eq!(parse(&few, 5_000, 9_000_000).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_frame_carrying_its_own_repair_is_never_stacked_with_copies() {
+        // A 2 byte Opus frame behind 5 bytes of padding that hold the browser channel's repairs.
+        let own = |seq| Frame {
+            data: vec![0x4B, 0x41, 5, seq as u8, 0xF7, 0, seq as u8, 0, 0],
+            ..frame(seq)
+        };
+        // Padding that a constant bit rate encoder adds is not a repair.
+        let padded = |seq| Frame {
+            data: vec![0x4B, 0x41, 3, seq as u8, 0, 0, 0],
+            ..frame(seq)
+        };
+        let mut history = History::default();
+        history.insert(own(1));
+        history.insert(frame(2));
+        history.insert(padded(3));
+        let sizes = |primary: &Frame| {
+            parse(
+                &build(111, primary, &history, &[1, 2]),
+                primary.seq,
+                primary.timestamp,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(sizes(&own(3)), 1);
+        // A plain frame still gets the plain copies, only not the padded one.
+        assert_eq!(sizes(&frame(3)), 2);
+        assert_eq!(sizes(&padded(4)), 3);
     }
 
     /// Share of frames that never reach the listener through a lossy link.
@@ -150,7 +265,12 @@ mod tests {
             history.insert(frame(seq));
             let payload = build(111, &frame(seq), &history, back);
             if link.send(seq * 20_000, payload.len()).is_some() {
-                got.extend(parse(&payload, seq, (seq * 960) as u32).unwrap().iter().map(|f| f.seq));
+                got.extend(
+                    parse(&payload, seq, (seq * 960) as u32)
+                        .unwrap()
+                        .iter()
+                        .map(|f| f.seq),
+                );
             }
         }
         1.0 - got.len() as f64 / total as f64
@@ -159,12 +279,19 @@ mod tests {
     #[test]
     fn copies_repair_random_and_burst_loss() {
         for (loss, limit) in [(0.1, 0.002), (0.2, 0.003), (0.3, 0.012)] {
-            let link = LinkConfig { loss, ..LinkConfig::default() };
+            let link = LinkConfig {
+                loss,
+                ..LinkConfig::default()
+            };
             let residual = missing(link, 3, copies_for(loss as f32, 1, false));
             assert!(residual < limit, "loss {loss}: {residual}");
         }
         // 200 ms bursts, about 6% of the time.
-        let link = LinkConfig { burst_chance: 0.006, burst_us: 200_000, ..LinkConfig::default() };
+        let link = LinkConfig {
+            burst_chance: 0.006,
+            burst_us: 200_000,
+            ..LinkConfig::default()
+        };
         let plain = missing(link.clone(), 5, &[]);
         let protected = missing(link, 5, copies_for(0.06, 10, false));
         assert!(protected < plain / 4.0, "{protected} vs {plain}");

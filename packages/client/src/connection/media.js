@@ -3,23 +3,41 @@
 //
 // The server is ICE-lite and accepts a restarted ICE username from a new address, so a
 // restart is applied locally: a new offer, answered with the server's unchanged description.
+import { PATIENT_SILENT_MS, quietPath } from './recovery.js';
 import { restartAnswer } from './sdp.js';
 
-const POLL_MS = 150;
-// The server sends something at least every 100 ms; this much silence means the path is dead.
-const SILENT_MS = 500;
-const RETRY_MS = 1200;
-const RESTARTS_BEFORE_GIVING_UP = 4;
+// The server sends something at least every 100 ms, which is what makes silence mean anything.
+const POLL_MS = 100;
+// A path that speaks again after we gave it up was only late: a stalled radio, or a computer too
+// busy to read its packets. Restarting makes both worse, so for this long afterwards it takes
+// much more silence to try again.
+const PATIENT_FOR_MS = 60_000;
+// No two restarts closer together than this.
+const RESTART_APART_MS = 400;
+// Joining is uneven: the handshake and the first tracks leave gaps of their own.
+const SETTLE_MS = 3000;
 const REPORT_MS = 10_000;
 
 const CAMERA = [
   { rid: 'l', scaleResolutionDownBy: 4, maxBitrate: 120_000, maxFramerate: 15, scalabilityMode: 'L1T2', active: true },
   { rid: 'h', scaleResolutionDownBy: 1, maxBitrate: 600_000, maxFramerate: 24, scalabilityMode: 'L1T2', active: true },
 ];
+// Two qualities at full size, so text stays sharp on a weak link: a slow one gives up motion,
+// not pixels. The server picks per listener; a short uplink drops the fast one first.
+// A browser that keeps only one sends `h`, which is what was sent before there were two.
+// Not yet tried in real browsers: how each encodes two full-size screen layers.
 const SCREEN = [
-  { active: false },
-  { scaleResolutionDownBy: 1, maxBitrate: 1_200_000, maxFramerate: 15, scalabilityMode: 'L1T3', active: true },
+  { rid: 'l', scaleResolutionDownBy: 1, maxBitrate: 100_000, maxFramerate: 3, scalabilityMode: 'L1T1', active: true },
+  { rid: 'h', scaleResolutionDownBy: 1, maxBitrate: 1_200_000, maxFramerate: 15, scalabilityMode: 'L1T3', active: true },
 ];
+
+/** The browser's encodings given our settings by rid; a single one is the large one. */
+function tune(encodings, wanted) {
+  encodings.forEach((encoding, i) => {
+    const { rid, ...rest } = wanted[encodings.length === 1 ? 1 : i] || {};
+    Object.assign(encoding, rest);
+  });
+}
 
 function preferCodecs(transceiver, kind, order) {
   const codecs = globalThis.RTCRtpSender?.getCapabilities?.(kind)?.codecs;
@@ -39,16 +57,31 @@ export class MediaConnection {
    * @param {object} options
    * @param {RTCIceServer[]} options.iceServers
    * @param {(message: {type: 'offer'|'answer'|'subscribe'|'screen', sdp?: string, mid?: string}) => boolean} options.send
-   * @param {(change: object) => void} options.onChange  `streams`, `state`, `pausedPeers`
+   * @param {(change: object) => void} options.onChange  `streams` and `screens` (peer -> MediaStream),
+   *   `state`, `iceState`, `pausedPeers`
    * @param {() => void} options.onFailed  nothing works any more: replace this connection
-   * @param {() => void} [options.onSilence]  the path went quiet; a chance to check signalling
+   * @param {() => void} [options.onSilence]  the path went quiet, or came back after a long
+   *   silence; a chance to check signalling
+   * @param {() => number} [options.signalHeardAt]  when signalling last received anything
+   *   (`SignalSocket.receivedAt`). With it a dead connection is replaced only once signalling
+   *   answers, or after a minute, so that an outage does not throw it away; without it, as soon
+   *   as restarts have failed
+   * @param {boolean} [options.redundancy]  experimental: repeat more earlier voice frames while the
+   *   uplink loses packets, fewer again where that adds to the loss or queues. It takes the audio
+   *   sender's transform, so not with `createVoice`. On a link with next to no room to spare the
+   *   try can leave a queue behind.
    */
-  constructor({ iceServers, send, onChange, onFailed, onSilence, PeerConnection = globalThis.RTCPeerConnection, log = () => {} }) {
-    Object.assign(this, { send, onChange, onFailed, onSilence, log });
+  constructor({ iceServers, send, onChange, onFailed, onSilence, signalHeardAt, redundancy = false, PeerConnection = globalThis.RTCPeerConnection, log = () => {} }) {
+    Object.assign(this, { send, onChange, onFailed, onSilence, signalHeardAt, redundancy, log });
+    this.signalledAt = 0; // the last offer, answer or resync
+    this.answeredAt = 0; // when signalling first answered during the present silence
+    this.movedReason = null; // a network change not yet acted on
+    this.restartedForMove = false;
     this.pc = new PeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
     this.work = Promise.resolve();
-    this.streams = new Map(); // peer -> MediaStream
-    this.receiving = new Map(); // mid -> {peer, track, stream}
+    this.streams = new Map(); // peer -> voice and camera
+    this.screens = new Map(); // peer -> shared screen
+    this.receiving = new Map(); // mid -> {peer, track, stream, streams, receiver}
     this.manifest = new Map();
     this.firstAnswer = '';
     this.tracks = {};
@@ -57,6 +90,8 @@ export class MediaConnection {
     this.heard = { bytes: 0, at: 0, quiet: 0 };
     this.restarts = 0;
     this.restartedAt = 0;
+    this.patientUntil = 0;
+    this.givenUp = null; // pair -> bytes it had received when we last gave up on the path
     this.video = new Map(); // mid -> {frames, at}
     this.reportedAt = Date.now();
   }
@@ -65,36 +100,56 @@ export class MediaConnection {
     return !!this.firstAnswer && !this.closed;
   }
 
+  /** Names this connection to the server for its whole life: the ICE username it began with. */
+  get id() {
+    return this.negotiated ? this.firstUfrag : undefined;
+  }
+
   async start(tracks) {
     const { pc } = this;
     this.audioTx = pc.addTransceiver('audio', { direction: 'sendonly' });
     const encodings = CAMERA.map((e) => ({ ...e }));
     this.videoTx = pc.addTransceiver('video', { direction: 'sendonly', sendEncodings: encodings });
+    this.shareTx = pc.addTransceiver('video', { direction: 'sendonly', sendEncodings: SCREEN.map((e) => ({ ...e })) });
+    preferCodecs(this.shareTx, 'video', ['vp8', 'rtx']);
     preferCodecs(this.audioTx, 'audio', ['red', 'opus']);
     preferCodecs(this.videoTx, 'video', ['vp8', 'rtx']);
+    if (this.redundancy && globalThis.RTCRtpScriptTransform) {
+      this.redWorker = new Worker(new URL('../voice/red-worker.js', import.meta.url), { type: 'module' });
+      this.audioTx.sender.transform = new RTCRtpScriptTransform(this.redWorker, {});
+    }
 
     pc.ontrack = ({ track, transceiver, streams }) => {
       const { mid } = transceiver;
-      const peer = this.manifest.get(mid)?.participant_id || streams?.[0]?.id;
+      const entry = this.manifest.get(mid);
+      const peer = entry?.participant_id || streams?.[0]?.id;
       if (!peer || this.closed) return;
-      const stream = this.streams.get(peer) || new MediaStream();
+      const kept = entry?.kind === 'screen_share' ? this.screens : this.streams;
+      const stream = kept.get(peer) || new MediaStream();
       const previous = this.receiving.get(mid);
       if (previous && previous.track !== track) previous.stream.removeTrack(previous.track);
       if (!stream.getTracks().includes(track)) stream.addTrack(track);
-      this.receiving.set(mid, { peer, track, stream, receiver: transceiver.receiver });
-      this.streams.set(peer, stream);
+      this.receiving.set(mid, { peer, track, stream, streams: kept, receiver: transceiver.receiver });
+      kept.set(peer, stream);
       this.publish();
     };
     pc.oniceconnectionstatechange = () => {
       if (this.closed) return;
       this.log('ice', { state: pc.iceConnectionState });
       this.onChange({ iceState: pc.iceConnectionState });
-      if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') this.restart();
+      // Unanswered checks alone are no reason: while anything arrives the path is only slow.
+      const quiet = Date.now() - this.heard.at > PATIENT_SILENT_MS;
+      // Not on top of a restart that is still being tried.
+      if (Date.now() - this.restartedAt < PATIENT_SILENT_MS) return;
+      if (pc.iceConnectionState === 'failed' || (pc.iceConnectionState === 'disconnected' && quiet)) this.restart();
     };
 
     this.setTracks(tracks);
     await this.enqueue(async () => {
       await pc.setLocalDescription(await pc.createOffer());
+      // Which of the two video senders carries the screen; the server needs it before the offer.
+      this.send({ type: 'screen', mid: this.shareTx.mid });
+      this.firstUfrag = /^a=ice-ufrag:(\S+)/m.exec(pc.localDescription.sdp)?.[1];
       this.send({ type: 'offer', sdp: pc.localDescription.sdp });
     });
     this.timer = setInterval(() => this.poll().catch(() => {}), POLL_MS);
@@ -111,6 +166,7 @@ export class MediaConnection {
 
   /** `tracks` lists what each published sender slot belongs to: [{participant_id, mid}]. */
   signal({ type, sdp, tracks }) {
+    this.signalledAt = Date.now();
     return this.enqueue(async () => {
       const { pc } = this;
       if (type === 'answer') {
@@ -127,7 +183,7 @@ export class MediaConnection {
           if (this.manifest.get(mid)?.participant_id === entry.peer) continue;
           entry.stream.removeTrack(entry.track);
           this.receiving.delete(mid);
-          if (!entry.stream.getTracks().length) this.streams.delete(entry.peer);
+          if (!entry.stream.getTracks().length) entry.streams.delete(entry.peer);
         }
         this.publish();
       }
@@ -138,33 +194,28 @@ export class MediaConnection {
   }
 
   publish() {
-    if (!this.closed) this.onChange({ streams: Object.fromEntries(this.streams) });
+    if (!this.closed) this.onChange({ streams: Object.fromEntries(this.streams), screens: Object.fromEntries(this.screens) });
   }
 
-  /** `{audio, video, share}`; a shared screen takes the camera's place on the video sender. */
+  /** `{audio, video, share}`. */
   setTracks(tracks) {
     this.tracks = tracks;
     if (!this.audioTx) return;
-    const video = tracks.share || tracks.video || null;
-    if (this.audioTx.sender.track !== (tracks.audio || null)) {
-      this.audioTx.sender.replaceTrack(tracks.audio || null).catch(() => {});
+    // 'text' where the browser knows it; an unknown hint is ignored and 'detail' stands.
+    if (tracks.share) {
+      tracks.share.contentHint = 'detail';
+      tracks.share.contentHint = 'text';
     }
-    if (this.videoTx.sender.track !== video) {
-      if (tracks.share) tracks.share.contentHint = 'detail';
-      this.videoTx.sender.replaceTrack(video).catch(() => {});
+    for (const [transceiver, track] of [[this.audioTx, tracks.audio], [this.videoTx, tracks.video], [this.shareTx, tracks.share]]) {
+      if (transceiver.sender.track !== (track || null)) transceiver.sender.replaceTrack(track || null).catch(() => {});
     }
     this.sendParameters();
-    // Tell the server which kind of picture the video sender carries now.
-    if (this.videoTx.mid && this.negotiated && this.sharing !== !!tracks.share) {
-      const sent = this.send({ type: 'screen', mid: tracks.share ? this.videoTx.mid : '' });
-      if (sent) this.sharing = !!tracks.share;
-    }
   }
 
   /** Signalling is back: repeat what the server may have missed. */
   resync() {
+    this.signalledAt = Date.now();
     if (this.negotiated) this.send({ type: 'subscribe' });
-    this.sharing = undefined;
     this.setTracks(this.tracks);
   }
 
@@ -175,26 +226,48 @@ export class MediaConnection {
       change(parameters);
       sender.setParameters(parameters).catch(() => {});
     };
-    const wanted = this.tracks.share ? SCREEN : CAMERA;
     set(this.videoTx.sender, (p) => {
-      p.degradationPreference = this.tracks.share ? 'maintain-resolution' : 'balanced';
-      p.encodings.forEach((encoding, i) => {
-        const { rid, ...rest } = wanted[p.encodings.length === 1 ? 1 : i] || {};
-        Object.assign(encoding, rest);
-      });
+      p.degradationPreference = 'balanced';
+      tune(p.encodings, CAMERA);
+    });
+    set(this.shareTx.sender, (p) => {
+      // Text has to stay readable: give up frame rate before resolution.
+      p.degradationPreference = 'maintain-resolution';
+      tune(p.encodings, SCREEN);
+      // Above the cameras. On the first encoding only: it counts for the whole sender, and
+      // Chrome refuses every parameter if a later one carries its own.
+      p.encodings[0].priority = 'medium';
     });
     set(this.audioTx.sender, (p) => {
       p.encodings[0].priority = 'high';
-      p.encodings[0].networkPriority = 'high';
     });
   }
 
-  /** Gather again and check from whatever network there is now. Harmless if nothing changed. */
+  /** The device says it is on another network: what was learned about the old one is void. */
+  moved(reason) {
+    this.patientUntil = 0;
+    this.givenUp = null;
+    // While joining there is nothing to restart, and nothing to save up for later.
+    if (!this.negotiated) return;
+    // Events come in pairs ('online', then 'change'): one restart answers both.
+    if (this.restartedForMove && Date.now() - this.restartedAt < RESTART_APART_MS) return;
+    // Kept if a restart has only just gone out: that one may have been made before the new
+    // network was there to gather on.
+    this.movedReason = reason;
+    this.restart(reason);
+  }
+
+  /** Gather again and check from whatever network there is now. */
   restart(reason = 'state') {
-    if (!this.negotiated || Date.now() - this.restartedAt < 400) return;
+    if (!this.negotiated || Date.now() - this.restartedAt < RESTART_APART_MS) return;
     this.restartedAt = Date.now();
-    this.restarts += 1;
+    this.restartedForMove = this.movedReason !== null;
+    this.movedReason = null;
+    // One made for a new network says nothing about holds, and may itself have been too early:
+    // it is retried as soon as a first one would be.
+    this.restarts = this.restartedForMove ? 0 : this.restarts + 1;
     this.log('restart', { reason });
+    this.redWorker?.postMessage({ reset: true });
     this.enqueue(async () => {
       const { pc } = this;
       if (pc.signalingState !== 'stable') return;
@@ -210,37 +283,74 @@ export class MediaConnection {
     if (this.closed) return;
     const now = Date.now();
     let pair = null;
+    let received = null;
+    let overPairs = 0;
+    const pairs = new Map();
     const inbound = [];
+    let sent = null; // the server's receiver report on our voice
     stats.forEach((report) => {
-      if (report.type === 'transport' && report.selectedCandidatePairId) pair = stats.get(report.selectedCandidatePairId);
+      if (report.type === 'transport') {
+        if (report.selectedCandidatePairId) pair = stats.get(report.selectedCandidatePairId);
+        received = report.bytesReceived ?? received;
+      }
+      if (report.type === 'candidate-pair') {
+        overPairs += report.bytesReceived || 0;
+        pairs.set(report.id, report.bytesReceived || 0);
+        // Firefox has no transport report; it marks the pair in use instead.
+        if (report.selected) pair = report;
+      }
       if (report.type === 'inbound-rtp') inbound.push(report);
+      if (report.type === 'remote-inbound-rtp' && report.kind === 'audio') sent = report;
     });
-    this.watchPath(pair?.bytesReceived ?? 0, now);
+    // All pairs together: after a restart the server may send on a pair before it is selected.
+    this.watchPath(received ?? overPairs, now, pairs);
     this.watchVideo(inbound, now);
     this.watchAudio(inbound, now);
+    if (this.redWorker && sent) this.watchUplink(sent);
     if (now - this.reportedAt >= REPORT_MS) this.report(pair, inbound, now);
   }
 
-  watchPath(bytes, now) {
+  watchPath(bytes, now, pairs = new Map()) {
     const { heard } = this;
+    if (this.movedReason) this.restart(this.movedReason);
+    if (this.givenUp && [...this.givenUp].some(([id, had]) => pairs.get(id) > had)) {
+      this.givenUp = null;
+      this.patientUntil = now + PATIENT_FOR_MS;
+      this.log('false-alarm', {});
+    }
     if (bytes !== heard.bytes) {
+      heard.first ||= now;
+      // Signalling may have given up during a silence this long; media is here, so it can be too.
+      if (this.restarts > 1) this.onSilence?.();
       Object.assign(heard, { bytes, at: now, quiet: 0 });
       this.restarts = 0;
+      this.answeredAt = 0;
       this.setState('ok');
       return;
     }
     if (!heard.at) return;
     heard.quiet += 1;
-    // Several quiet polls as well as the time, so a throttled tab does not look like silence.
-    if (heard.quiet < 3 || now - heard.at < SILENT_MS) return;
+    // What was already on its way when media stopped is no answer.
+    const signalled = Math.max(this.signalledAt, this.signalHeardAt?.() || 0);
+    if (!this.answeredAt && signalled > heard.at + 1000) this.answeredAt = now;
+    const next = quietPath({
+      polls: heard.quiet,
+      quiet: now - heard.at,
+      patient: now < this.patientUntil || now - heard.first < SETTLE_MS,
+      restarts: this.restarts,
+      sinceRestart: now - this.restartedAt,
+      answering: !this.signalHeardAt ? null : this.answeredAt ? signalled - this.answeredAt : -1,
+    });
+    if (next === 'ok') return;
     this.setState('connecting');
-    if (now - this.restartedAt < RETRY_MS) return;
+    if (next === 'wait') return;
     this.onSilence?.();
-    if (this.restarts >= RESTARTS_BEFORE_GIVING_UP) {
+    if (next === 'give-up') {
       this.setState('failed');
       this.restarts = 0;
       this.onFailed();
     } else {
+      this.givenUp = pairs;
       this.restart('silence');
     }
   }
@@ -249,7 +359,8 @@ export class MediaConnection {
   watchVideo(inbound, now) {
     const paused = [];
     for (const report of inbound) {
-      if (report.kind !== 'video') continue;
+      // A still screen sends nothing, which is not a paused camera.
+      if (report.kind !== 'video' || this.manifest.get(report.mid)?.kind === 'screen_share') continue;
       const seen = this.video.get(report.mid);
       if (!seen || seen.frames !== report.framesDecoded) this.video.set(report.mid, { frames: report.framesDecoded, at: now });
       else if (now - seen.at > 2000 && seen.frames > 0) {
@@ -287,6 +398,18 @@ export class MediaConnection {
     }
   }
 
+  /** Tell the redundancy worker how our voice arrives, once per receiver report. */
+  watchUplink({ timestamp, fractionLost = 0, roundTripTime = 0 }) {
+    if (timestamp === this.uplinkAt) return;
+    this.uplinkAt = timestamp;
+    const codecs = this.audioTx.sender.getParameters().codecs || [];
+    this.redWorker.postMessage({
+      loss: fractionLost,
+      rtt: roundTripTime,
+      redTypes: codecs.filter((c) => /\/red$/i.test(c.mimeType)).map((c) => c.payloadType),
+    });
+  }
+
   report(pair, inbound, now) {
     const sum = (key) => inbound.reduce((total, r) => total + (r[key] || 0), 0);
     const totals = { bytes: sum('bytesReceived'), lost: sum('packetsLost'), packets: sum('packetsReceived'), sent: pair?.bytesSent || 0 };
@@ -312,6 +435,7 @@ export class MediaConnection {
   close() {
     this.closed = true;
     clearInterval(this.timer);
+    this.redWorker?.terminate();
     this.pc.close();
   }
 }

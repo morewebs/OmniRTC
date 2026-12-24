@@ -22,13 +22,21 @@ pub struct Pacer<T> {
 
 impl<T> Default for Pacer<T> {
     fn default() -> Self {
-        Pacer { queues: [VecDeque::new(), VecDeque::new()], budget: 0.0, refilled: None }
+        Pacer {
+            queues: [VecDeque::new(), VecDeque::new()],
+            budget: 0.0,
+            refilled: None,
+        }
     }
 }
 
 impl<T> Pacer<T> {
     pub fn push(&mut self, class: usize, bytes: usize, item: T, now: Instant) {
-        self.queues[class.min(1)].push_back(Queued { at: now, bytes, item });
+        self.queues[class.min(1)].push_back(Queued {
+            at: now,
+            bytes,
+            item,
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -37,7 +45,9 @@ impl<T> Pacer<T> {
 
     pub fn drain(&mut self, rate_bps: u64, now: Instant) -> Vec<T> {
         let per_second = rate_bps as f64 / 8.0;
-        let elapsed = self.refilled.map_or(BURST, |then| now.saturating_duration_since(then));
+        let elapsed = self
+            .refilled
+            .map_or(BURST, |then| now.saturating_duration_since(then));
         self.refilled = Some(now);
         let cap = per_second * BURST.as_secs_f64() + 1_500.0;
         self.budget = (self.budget + per_second * elapsed.as_secs_f64()).min(cap);
@@ -54,7 +64,19 @@ impl<T> Pacer<T> {
 
     /// How long the oldest queued packet of a class has waited.
     pub fn waiting(&self, class: usize, now: Instant) -> Duration {
-        self.queues[class].front().map_or(Duration::ZERO, |q| now.saturating_duration_since(q.at))
+        self.queues[class]
+            .front()
+            .map_or(Duration::ZERO, |q| now.saturating_duration_since(q.at))
+    }
+
+    /// Bytes of a class that wait for their turn.
+    pub fn queued(&self, class: usize) -> usize {
+        self.queues[class].iter().map(|q| q.bytes).sum()
+    }
+
+    /// Throw away what of a class is no longer to be sent.
+    pub fn retain(&mut self, class: usize, mut keep: impl FnMut(&T) -> bool) {
+        self.queues[class].retain(|q| keep(&q.item));
     }
 
     /// Throw away a class that fell too far behind, returning what was dropped.

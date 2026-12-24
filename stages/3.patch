@@ -1,0 +1,1357 @@
+diff --git a/crates/omnirtc-core/src/lib.rs b/crates/omnirtc-core/src/lib.rs
+index e7de2ac..8ccacbc 100644
+--- a/crates/omnirtc-core/src/lib.rs
++++ b/crates/omnirtc-core/src/lib.rs
+@@ -22,4 +22,5 @@ pub mod path;
+ pub mod ration;
+ pub mod red;
+ pub mod repair;
++pub mod request;
+ pub mod video;
+diff --git a/crates/omnirtc-core/src/request.rs b/crates/omnirtc-core/src/request.rs
+new file mode 100644
+index 0000000..aabe947
+--- /dev/null
++++ b/crates/omnirtc-core/src/request.rs
+@@ -0,0 +1,613 @@
++//! When to ask a publisher to send lost video again. Its uplink also carries its voice, so a
++//! request is made only once a gap is older than the link's reordering, once a round trip, while
++//! the answer can still be played, and within a share of what is received; what a picture cannot
++//! do without goes first.
++//!
++//! A request here is for everything missing on a stream at once: that is what the transport
++//! underneath sends when it is let ask.
++//!
++//! It also says when the upload loses so much that resends cannot keep a large picture whole.
++
++use std::collections::{BTreeMap, HashMap, VecDeque};
++use std::time::{Duration, Instant};
++
++const BUCKET: Duration = Duration::from_millis(100);
++/// The window is this many buckets: two seconds, as for the repair sent to listeners.
++const BUCKETS: usize = 20;
++
++/// Video asked for again, of video received. Everything, keyframes included, stays in `total`.
++struct Caps {
++    video: f64,
++    total: f64,
++}
++
++const NORMAL: Caps = Caps {
++    video: 0.40,
++    total: 0.50,
++};
++/// For links losing a quarter to half of everything.
++const EMERGENCY: Caps = Caps {
++    video: 1.50,
++    total: 1.50,
++};
++/// Allowed in the window on top of the share, so that a burst can be repaired at low bitrates.
++const FLOOR_BYTES: usize = 16_000;
++/// Video older than this is past waiting for.
++const PLAYABLE: Duration = Duration::from_millis(2_500);
++/// Answers timed, to tell the round trip of a peer that only publishes.
++const SAMPLES: usize = 16;
++const SOONEST: Duration = Duration::from_millis(30);
++/// Assumed until the round trip has been measured.
++const ROUND_TRIP: Duration = Duration::from_millis(100);
++/// How long a gap is left to fill by itself: more once the link has been seen to reorder.
++const HOLD: (Duration, Duration) = (Duration::from_millis(10), Duration::from_millis(150));
++/// A link is taken to reorder like this for this long after it last did.
++const REORDERED_FOR: Duration = Duration::from_secs(10);
++/// The transport asks at most this often per connection.
++const APART: Duration = Duration::from_millis(35);
++/// The transport gives a packet up after this many requests, or once this many newer ones are in.
++const ASKS: u8 = 5;
++const REACH: u64 = 100;
++
++/// Loss on the way up from which only a camera's smallest layer is worth forwarding, the loss it
++/// has to fall to before the others are again, and the least time between changes.
++const HEAVY: (f64, f64) = (0.15, 0.08);
++const HEAVY_FOR: Duration = Duration::from_secs(5);
++/// Too few packets to say anything about loss.
++const ENOUGH: usize = 40;
++/// Buckets left out of the loss, those missing most: what one short cut took is counted all at
++/// once when the link returns, and says nothing about how it loses otherwise.
++const CUT: usize = 2;
++
++/// What is missing, most important first.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Priority {
++    Keyframe,
++    Base,
++    /// Layers nothing depends on.
++    Upper,
++}
++
++/// What the request needs to know of a video packet that arrived.
++#[derive(Debug, Clone, Copy)]
++pub struct Arrived {
++    /// Simulcast layer, 0 being the smallest.
++    pub rank: u8,
++    /// Extended sequence number.
++    pub seq: u64,
++    pub timestamp: u32,
++    pub frame_start: bool,
++    pub keyframe: bool,
++    /// Temporal layer.
++    pub tid: u8,
++    pub bytes: usize,
++}
++
++#[derive(Debug, Clone, Copy)]
++struct Missing {
++    since: Instant,
++    /// The bucket turn that counted it as a gap.
++    counted: u64,
++    /// First and newest request.
++    asked: Option<(Instant, Instant)>,
++    asks: u8,
++    priority: Priority,
++}
++
++#[derive(Debug)]
++struct Stream {
++    rank: u8,
++    highest: u64,
++    /// Timestamp and temporal layer of the newest packet.
++    newest: (u32, u8),
++    keyframe: Option<u32>,
++    bytes: usize,
++    missing: BTreeMap<u64, Missing>,
++    asked: Option<Instant>,
++}
++
++#[derive(Debug, Default, Clone, Copy)]
++struct Bucket {
++    /// Bytes received and asked for.
++    received: usize,
++    asked: usize,
++    /// Packets that came and that did not come in their turn.
++    packets: usize,
++    gaps: usize,
++}
++
++#[derive(Debug, Default)]
++pub struct Requests {
++    streams: HashMap<u32, Stream>,
++    /// From a first request to what it asked for arriving.
++    answers: VecDeque<Duration>,
++    /// The longest a packet was late of its own accord, and when.
++    late: Option<(Duration, Instant)>,
++    last: Option<Instant>,
++    buckets: [Bucket; BUCKETS],
++    /// Whether the upload loses heavily, and since when.
++    heavy: Option<(bool, Instant)>,
++    turned: Option<Instant>,
++    at: usize,
++    /// Buckets passed, to find the one a gap was counted in.
++    turns: u64,
++    emergency: bool,
++}
++
++impl Requests {
++    pub fn set_emergency(&mut self, on: bool) {
++        self.emergency = on;
++    }
++
++    /// The round trip: as measured elsewhere, else from the answers to requests. A quarter from
++    /// the shortest, as a lost request makes an answer look slow and a late packet look quick.
++    fn round_trip(&self, measured: Option<Duration>) -> Duration {
++        let own = || {
++            let mut sorted: Vec<Duration> = self.answers.iter().copied().collect();
++            sorted.sort_unstable();
++            sorted.get(sorted.len() / 4).copied()
++        };
++        measured
++            .or_else(own)
++            .unwrap_or(ROUND_TRIP)
++            .clamp(SOONEST, Duration::from_secs(1))
++    }
++
++    pub fn received(&mut self, stream: u32, packet: Arrived, now: Instant) {
++        self.turn(now);
++        let round_trip = self.round_trip(None);
++        self.buckets[self.at].received += packet.bytes;
++        self.buckets[self.at].packets += 1;
++        let new = !self.streams.contains_key(&stream);
++        let s = self.streams.entry(stream).or_insert_with(|| Stream {
++            rank: packet.rank,
++            highest: packet.seq,
++            newest: (packet.timestamp, packet.tid),
++            keyframe: None,
++            bytes: packet.bytes,
++            missing: BTreeMap::new(),
++            asked: None,
++        });
++        s.bytes = (s.bytes * 15 + packet.bytes) / 16;
++        if packet.keyframe {
++            s.keyframe = Some(packet.timestamp);
++        }
++        if let Some(gap) = s.missing.remove(&packet.seq) {
++            let answered = gap
++                .asked
++                .map(|(first, _)| now.saturating_duration_since(first));
++            // Quicker than any round trip here is a packet that was on its way anyway.
++            if let Some(answered) = answered.filter(|after| *after > SOONEST) {
++                self.answers.push_back(answered);
++                if self.answers.len() > SAMPLES {
++                    self.answers.pop_front();
++                }
++            }
++            // Sooner than a resend could have come: it was only late.
++            if answered.is_none_or(|after| after < round_trip / 2) {
++                // Taken back where it was counted: from the current bucket, one that has
++                // nothing to subtract from yet would leave jitter looking like loss.
++                let ago = (self.turns - gap.counted) as usize;
++                if ago < BUCKETS {
++                    let counted = &mut self.buckets[(self.at + BUCKETS - ago) % BUCKETS];
++                    counted.gaps = counted.gaps.saturating_sub(1);
++                }
++                let late = now.saturating_duration_since(gap.since);
++                if self
++                    .late
++                    .is_none_or(|(most, at)| late >= most || now - at > REORDERED_FOR)
++                {
++                    self.late = Some((late, now));
++                }
++            }
++        }
++        if packet.seq <= s.highest || new {
++            return;
++        }
++        // A gap inside one frame is of that frame's kind; between frames it could be any.
++        let (timestamp, tid) = s.newest;
++        let priority = if s.keyframe == Some(packet.timestamp) && !packet.frame_start {
++            Priority::Keyframe
++        } else if timestamp == packet.timestamp && tid > 0 {
++            Priority::Upper
++        } else {
++            Priority::Base
++        };
++        self.buckets[self.at].gaps += (packet.seq - s.highest - 1).min(REACH) as usize;
++        for seq in (s.highest + 1).max(packet.seq.saturating_sub(REACH))..packet.seq {
++            s.missing.insert(
++                seq,
++                Missing {
++                    since: now,
++                    counted: self.turns,
++                    asked: None,
++                    asks: 0,
++                    priority,
++                },
++            );
++        }
++        s.highest = packet.seq;
++        s.newest = (packet.timestamp, packet.tid);
++        s.missing = s.missing.split_off(&s.highest.saturating_sub(REACH));
++    }
++
++    /// The stream was replaced by another and will send no more.
++    pub fn forget(&mut self, stream: u32) {
++        self.streams.remove(&stream);
++    }
++
++    /// The streams to ask for now. `wanted` says whether anyone would be shown the stream.
++    pub fn due(
++        &mut self,
++        wanted: impl Fn(u32) -> bool,
++        round_trip: Option<Duration>,
++        now: Instant,
++    ) -> Vec<u32> {
++        if self.last.is_some_and(|at| now - at < APART) {
++            return Vec::new();
++        }
++        self.turn(now);
++        let round_trip = self.round_trip(round_trip);
++        let hold = self
++            .late
++            .filter(|(_, at)| now.saturating_duration_since(*at) < REORDERED_FOR)
++            .map_or(HOLD.0, |(late, _)| {
++                (late + HOLD.0 / 2).clamp(HOLD.0, HOLD.1)
++            });
++        let mut due: Vec<(Priority, u8, u32, usize)> = self
++            .streams
++            .iter_mut()
++            .filter_map(|(&id, s)| {
++                s.missing.retain(|_, m| {
++                    m.asks < ASKS && now.saturating_duration_since(m.since) < PLAYABLE
++                });
++                if !wanted(id) || s.asked.is_some_and(|at| now - at < round_trip) {
++                    return None;
++                }
++                let age = |m: &Missing| now.saturating_duration_since(m.since);
++                let useful = |m: &&Missing| age(m) + round_trip / 2 < PLAYABLE;
++                let priority = s
++                    .missing
++                    .values()
++                    .filter(useful)
++                    .filter(|m| age(m) >= hold)
++                    .map(|m| m.priority)
++                    .min()?;
++                // A gap just opened may be a late packet: let it settle, unless others have
++                // waited long for it.
++                let unasked = || s.missing.values().filter(|m| m.asked.is_none()).map(age);
++                if unasked().any(|age| age < hold) && unasked().all(|age| age < hold * 2) {
++                    return None;
++                }
++                Some((priority, s.rank, id, s.missing.len() * s.bytes))
++            })
++            .collect();
++        due.sort_unstable();
++        due.retain(|&(priority, _, _, bytes)| self.spend(priority, bytes));
++        for &(_, _, id, _) in &due {
++            let Some(s) = self.streams.get_mut(&id) else {
++                continue;
++            };
++            s.asked = Some(now);
++            for gap in s.missing.values_mut() {
++                gap.asked = Some((gap.asked.map_or(now, |(first, _)| first), now));
++                gap.asks += 1;
++            }
++            self.last = Some(now);
++        }
++        due.into_iter().map(|(_, _, id, _)| id).collect()
++    }
++
++    /// Whether so much is lost on the way up that a large picture cannot be kept whole.
++    pub fn heavy_loss(&mut self, now: Instant) -> bool {
++        self.turn(now);
++        let mut buckets = self.buckets;
++        buckets.sort_unstable_by_key(|b| b.gaps);
++        let (packets, gaps) = buckets[..BUCKETS - CUT]
++            .iter()
++            .fold((0, 0), |a, b| (a.0 + b.packets, a.1 + b.gaps));
++        let loss = gaps as f64 / (packets + gaps).max(1) as f64;
++        let (heavy, since) = self.heavy.map_or((false, None), |(h, at)| (h, Some(at)));
++        let change = if heavy {
++            loss < HEAVY.1
++        } else {
++            loss > HEAVY.0
++        };
++        let settled = since.is_none_or(|at| now.saturating_duration_since(at) >= HEAVY_FOR);
++        if change && packets >= ENOUGH && settled {
++            self.heavy = Some((!heavy, now));
++            return !heavy;
++        }
++        heavy
++    }
++
++    fn spend(&mut self, priority: Priority, bytes: usize) -> bool {
++        // The share is for a link that keeps losing. What one cut took from an otherwise clean
++        // one comes as a single large lump, which would not fit, and so neither would anything
++        // lost while it waited: it is asked for outside the share.
++        if self.buckets.iter().filter(|b| b.gaps > 0).count() <= CUT {
++            return true;
++        }
++        let caps = if self.emergency { EMERGENCY } else { NORMAL };
++        let (received, asked) = self
++            .buckets
++            .iter()
++            .fold((0, 0), |a, b| (a.0 + b.received, a.1 + b.asked));
++        let share = match priority {
++            Priority::Keyframe => caps.total,
++            Priority::Base => caps.video,
++            // Part of it stays free for what the picture depends on.
++            Priority::Upper => caps.video * 0.8,
++        };
++        let limit = (received as f64 * share) as usize + FLOOR_BYTES;
++        let fits = asked + bytes <= limit;
++        if fits {
++            self.buckets[self.at].asked += bytes;
++        }
++        fits
++    }
++
++    fn turn(&mut self, now: Instant) {
++        let turned = *self.turned.get_or_insert(now);
++        let passed =
++            (now.saturating_duration_since(turned).as_nanos() / BUCKET.as_nanos()) as usize;
++        for _ in 0..passed.min(BUCKETS) {
++            self.at = (self.at + 1) % BUCKETS;
++            self.buckets[self.at] = Bucket::default();
++        }
++        self.turns += passed as u64;
++        if passed > 0 {
++            self.turned = Some(turned + BUCKET * passed as u32);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const RTT: Option<Duration> = Some(Duration::from_millis(200));
++
++    fn packet(seq: u64) -> Arrived {
++        Arrived {
++            rank: 0,
++            seq,
++            timestamp: seq as u32,
++            frame_start: true,
++            keyframe: false,
++            tid: 0,
++            bytes: 1_000,
++        }
++    }
++
++    /// Times, in ms, at which stream 1 is asked for between `from` and `to`.
++    fn asked(requests: &mut Requests, start: Instant, from: u64, to: u64) -> Vec<u64> {
++        (from..to)
++            .step_by(5)
++            .filter(|ms| {
++                let now = start + Duration::from_millis(*ms);
++                !requests.due(|_| true, RTT, now).is_empty()
++            })
++            .collect()
++    }
++
++    fn receive(requests: &mut Requests, start: Instant, ms: u64, seq: u64) {
++        requests.received(1, packet(seq), start + Duration::from_millis(ms));
++    }
++
++    #[test]
++    fn a_loss_is_asked_for_once_a_round_trip_and_not_for_ever() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        receive(&mut requests, start, 0, 0);
++        receive(&mut requests, start, 0, 2);
++        let times = asked(&mut requests, start, 0, 4_000);
++        assert_eq!(times, [10, 210, 410, 610, 810]);
++    }
++
++    #[test]
++    fn a_link_that_reorders_is_not_asked_once_it_is_known() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        let mut times = Vec::new();
++        // Every tenth packet comes 40 ms late.
++        for n in 0..200u64 {
++            let ms = n * 10;
++            if n % 10 != 5 {
++                receive(&mut requests, start, ms, n);
++            }
++            if n % 10 == 9 {
++                receive(&mut requests, start, ms, n - 4);
++            }
++            times.extend(asked(&mut requests, start, ms, ms + 10));
++        }
++        assert!(times.iter().all(|ms| *ms < 200), "{times:?}");
++        // A packet that does not come is still asked for, only a little later.
++        receive(&mut requests, start, 2_000, 201);
++        assert_eq!(asked(&mut requests, start, 2_000, 2_100), [2_035]);
++    }
++
++    #[test]
++    fn a_long_round_trip_is_learned_from_the_answers() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        let mut times = Vec::new();
++        let mut answers = Vec::new();
++        for n in 0..300u64 {
++            let ms = n * 10;
++            // Every twentieth is lost; what is asked for arrives 400 ms later.
++            if n % 20 != 10 {
++                requests.received(1, packet(n), start + Duration::from_millis(ms));
++            }
++            answers.retain(|&(at, seq): &(u64, u64)| {
++                if at <= ms {
++                    requests.received(1, packet(seq), start + Duration::from_millis(ms));
++                }
++                at > ms
++            });
++            let now = start + Duration::from_millis(ms);
++            if !requests.due(|_| true, None, now).is_empty() {
++                times.push(ms);
++                for &seq in requests.streams[&1].missing.keys() {
++                    if !answers.iter().any(|a| a.1 == seq) {
++                        answers.push((ms + 400, seq));
++                    }
++                }
++            }
++        }
++        // At first every 100 ms; once answers are in, once in about 400 ms.
++        let late: Vec<u64> = times
++            .windows(2)
++            .filter(|w| w[0] > 1_500)
++            .map(|w| w[1] - w[0])
++            .collect();
++        assert!(late.iter().all(|gap| *gap >= 400), "{late:?}");
++    }
++
++    #[test]
++    fn heavy_loss_is_told_from_light_and_does_not_flap() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        let mut changes = Vec::new();
++        let mut heavy = false;
++        // Every tenth lost for 4 s, then every fourth for 4 s, then none.
++        for n in 0..2_000u64 {
++            let ms = n * 10;
++            let every = match ms {
++                0..4_000 => 10,
++                4_000..8_000 => 4,
++                _ => u64::MAX,
++            };
++            let now = start + Duration::from_millis(ms);
++            if n % every != 1 {
++                requests.received(1, packet(n), now);
++            }
++            if requests.heavy_loss(now) != heavy {
++                heavy = !heavy;
++                changes.push(ms);
++            }
++        }
++        let [on, off] = changes[..] else {
++            panic!("{changes:?}")
++        };
++        assert!((4_000..6_000).contains(&on), "{on}");
++        assert!((on + 5_000..11_000).contains(&off), "{off}");
++    }
++
++    #[test]
++    fn nothing_that_nobody_is_shown_or_could_play() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        receive(&mut requests, start, 0, 0);
++        receive(&mut requests, start, 0, 2);
++        let now = start + Duration::from_millis(20);
++        assert!(requests.due(|_| false, RTT, now).is_empty());
++        assert!(asked(&mut requests, start, 2_400, 3_000).is_empty());
++    }
++
++    /// Bytes asked for as a percent of bytes received, when every other packet is lost and the
++    /// resends never come.
++    fn granted(emergency: bool) -> f64 {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        requests.set_emergency(emergency);
++        let (mut received, mut wanted) = (0, 0);
++        for n in 0..2_000u64 {
++            let ms = n * 5;
++            receive(&mut requests, start, ms, n * 2);
++            received += 1_000;
++            if !asked(&mut requests, start, ms, ms + 5).is_empty() {
++                wanted += requests.streams[&1].missing.len() * requests.streams[&1].bytes;
++            }
++        }
++        100.0 * wanted as f64 / received as f64
++    }
++
++    #[test]
++    fn requests_stay_within_their_share_of_what_is_received() {
++        let (normal, emergency) = (granted(false), granted(true));
++        assert!((30.0..45.0).contains(&normal), "{normal}");
++        assert!(emergency > normal * 2.0 && emergency < 160.0, "{emergency}");
++    }
++
++    #[test]
++    fn what_the_picture_needs_goes_first_when_there_is_not_room_for_all() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        // A link that keeps losing: a third stream missed a packet in each of three tenths.
++        for n in 0..4 {
++            let now = start + Duration::from_millis(n * 100);
++            requests.received(3, packet(n * 2), now);
++        }
++        // Three packets of 10 kB missing on each of a high layer and the smallest one.
++        let now = start + Duration::from_millis(400);
++        for (id, rank) in [(1, 2), (2, 0)] {
++            for seq in [0, 4] {
++                let large = Arrived {
++                    rank,
++                    seq,
++                    bytes: 10_000,
++                    ..packet(seq)
++                };
++                requests.received(id, large, now);
++            }
++        }
++        // 44 kB received: 18 kB of share and 16 kB of floor, room for one of the two.
++        let wanted = |id| id != 3;
++        let due = requests.due(wanted, RTT, now + Duration::from_millis(20));
++        assert_eq!(due, [2]);
++    }
++
++    #[test]
++    fn what_an_outage_took_is_asked_for_and_does_not_silence_what_is_lost_after_it() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        let mut times = Vec::new();
++        // 160 kbit/s: a packet every 50 ms. 1.6 s lost at 4 s, and one more at 5.8 s.
++        for n in 0..160u64 {
++            let ms = n * 50;
++            if !((80..112).contains(&n) || n == 116) {
++                receive(&mut requests, start, ms, n);
++            }
++            times.extend(asked(&mut requests, start, ms, ms + 50));
++        }
++        assert!(
++            times.iter().any(|ms| (5_600..5_700).contains(ms)),
++            "{times:?}"
++        );
++        assert!(
++            times.iter().any(|ms| (5_850..6_200).contains(ms)),
++            "{times:?}"
++        );
++    }
++
++    #[test]
++    fn a_link_that_only_jitters_is_not_heavy_loss() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        // A packet every 10 ms, each up to 150 ms late, none lost.
++        let mut arrivals: Vec<(u64, u64)> = (0..2_000u64)
++            .map(|n| (n * 10 + n * 7_919 % 151, n))
++            .collect();
++        arrivals.sort_unstable();
++        for (ms, n) in arrivals {
++            let now = start + Duration::from_millis(ms);
++            requests.received(1, packet(n), now);
++            assert!(!requests.heavy_loss(now), "at {ms} ms");
++        }
++    }
++
++    #[test]
++    fn one_short_cut_is_not_heavy_loss() {
++        let start = Instant::now();
++        let mut requests = Requests::default();
++        // 100 packets a second, nothing lost but 400 ms of them.
++        for n in 0..2_000u64 {
++            let now = start + Duration::from_millis(n * 10);
++            if !(1_000..1_040).contains(&n) {
++                requests.received(1, packet(n), now);
++            }
++            assert!(!requests.heavy_loss(now), "at {} ms", n * 10);
++        }
++    }
++}
+diff --git a/crates/omnirtc-sfu/src/peer.rs b/crates/omnirtc-sfu/src/peer.rs
+index 446e980..71196a1 100644
+--- a/crates/omnirtc-sfu/src/peer.rs
++++ b/crates/omnirtc-sfu/src/peer.rs
+@@ -10,6 +10,7 @@ use omnirtc_core::bwe::BandwidthController;
+ use omnirtc_core::pacer::Pacer;
+ use omnirtc_core::path::PathTracker;
+ use omnirtc_core::repair::{Priority, RepairBudget, Resends, Verdict};
++use omnirtc_core::request::Requests;
+ use omnirtc_core::video::VideoInfo;
+ use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+ use str0m::crypto::dtls::DtlsCert;
+@@ -166,6 +167,12 @@ pub(crate) struct Peer {
+     /// Username fragments the client has checked with.
+     pub ufrags: VecDeque<String>,
+     keyframe_asked: HashMap<(Mid, u8), Instant>,
++    /// When to ask for what of its video was lost on the way here.
++    pub requests: Requests,
++    /// Incoming video streams, by their SSRC.
++    pub video_streams: HashMap<u32, (Mid, u8)>,
++    /// Layers no subscriber takes: not worth asking for again.
++    pub unwatched: HashSet<(Mid, u8)>,
+     pub blocked_notice: HashMap<TrackKind, Instant>,
+     pub seen: HashSet<(TrackKind, &'static str)>,
+     pub subscriptions: HashMap<Publication, Subscription>,
+@@ -274,6 +281,14 @@ fn red_mids(sdp: &str) -> HashSet<Mid> {
+     found
+ }
+ 
++/// The description as the peer is to read it: without `a=ice-lite`. We still only answer checks,
++/// but told so, a browser nominates a path only on a later check, a second or more later on a long
++/// round trip, and no DTLS answer can leave before a path is nominated. Without the line it
++/// nominates with its first check.
++fn without_ice_lite(sdp: &str) -> String {
++    sdp.replace("a=ice-lite\r\n", "")
++}
++
+ /// One certificate for the whole process: making one takes far longer than a room may be held up.
+ pub fn certificate() -> Option<DtlsCert> {
+     static CERTIFICATE: OnceLock<Option<DtlsCert>> = OnceLock::new();
+@@ -349,6 +364,9 @@ impl Peer {
+             recent: HashMap::new(),
+             ufrags: VecDeque::new(),
+             keyframe_asked: HashMap::new(),
++            requests: Requests::default(),
++            video_streams: HashMap::new(),
++            unwatched: HashSet::new(),
+             blocked_notice: HashMap::new(),
+             seen: HashSet::new(),
+             subscriptions: HashMap::new(),
+@@ -433,7 +451,7 @@ impl Peer {
+         if self.first_ufrag.is_none() {
+             self.first_ufrag = self.remote_ufrag().map(str::to_string);
+         }
+-        let answer = answer.to_sdp_string();
++        let answer = without_ice_lite(&answer.to_sdp_string());
+         // Only if the peer offered it under the number we use.
+         Ok(if red_mids(sdp).is_empty() {
+             answer
+@@ -518,7 +536,7 @@ impl Peer {
+             tracks.push((source.clone(), mid, *kind));
+         }
+         let (offer, pending) = api.apply()?;
+-        let mut sdp = add_red(&offer.to_sdp_string());
++        let mut sdp = without_ice_lite(&add_red(&offer.to_sdp_string()));
+         if self.parity_numbers_free() {
+             sdp = protect::add_parity(&sdp, "a=sendonly");
+         }
+@@ -628,6 +646,72 @@ impl Peer {
+         api.stream_tx_by_mid(mid, None).map_or(0, |s| *s.ssrc())
+     }
+ 
++    /// A packet came on this video stream, which replaces any other that carried the layer.
++    pub fn watch_stream(&mut self, ssrc: u32, mid: Mid, rank: u8) {
++        if self.video_streams.contains_key(&ssrc) {
++            return;
++        }
++        let requests = &mut self.requests;
++        self.video_streams.retain(|&old, layer| {
++            let replaced = *layer == (mid, rank);
++            if replaced {
++                requests.forget(old);
++            }
++            !replaced
++        });
++        self.video_streams.insert(ssrc, (mid, rank));
++    }
++
++    /// str0m would ask for every gap at once, every 33 ms, five times over. Its requests are
++    /// kept off every video stream and let through only when one is worth making. One left on,
++    /// even with nothing to send (a screen nobody shares), keeps str0m's request timer running,
++    /// and a request let through then finds that it has just run and is never sent.
++    fn keep_quiet(&mut self) {
++        let mut api = self.rtc.direct_api();
++        for (&mid, _) in self.inbound.iter().filter(|(_, k)| **k != TrackKind::Audio) {
++            let layers = self.rids.iter().filter(|((of, _), _)| *of == mid);
++            for rid in std::iter::once(None).chain(layers.map(|(_, rid)| *rid)) {
++                if let Some(stream) = api.stream_rx_by_mid(mid, rid) {
++                    stream.suppress_nack(true);
++                }
++            }
++        }
++    }
++
++    fn let_ask(&mut self, mid: Mid, rank: u8) {
++        let rid = self.rids.get(&(mid, rank)).copied().flatten();
++        if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(mid, rid) {
++            stream.suppress_nack(false);
++        }
++    }
++
++    /// Let str0m ask for the streams that are due. Returns whether there is anything to send.
++    pub fn ask_for_resends(&mut self, now: Instant) -> bool {
++        self.keep_quiet();
++        let round_trip = self.metrics.rtt_ms.map(Duration::from_millis);
++        let (streams, unwatched) = (&self.video_streams, &self.unwatched);
++        let due: Vec<(Mid, u8)> = self
++            .requests
++            .due(
++                |ssrc| streams.get(&ssrc).is_some_and(|s| !unwatched.contains(s)),
++                round_trip,
++                now,
++            )
++            .into_iter()
++            .filter_map(|ssrc| self.video_streams.get(&ssrc).copied())
++            .collect();
++        if due.is_empty() {
++            return false;
++        }
++        for &(mid, rank) in &due {
++            self.let_ask(mid, rank);
++        }
++        // Its timers are what make the request.
++        let asked = self.rtc.handle_input(str0m::Input::Timeout(now)).is_ok();
++        self.keep_quiet();
++        asked
++    }
++
+     /// Hand one packet to str0m, which adds the header extensions and encrypts.
+     pub fn write(&mut self, packet: Queued, nackable: bool) {
+         let mut api = self.rtc.direct_api();
+diff --git a/crates/omnirtc-sfu/src/proving/mod.rs b/crates/omnirtc-sfu/src/proving/mod.rs
+index 66fc791..6a5332f 100644
+--- a/crates/omnirtc-sfu/src/proving/mod.rs
++++ b/crates/omnirtc-sfu/src/proving/mod.rs
+@@ -5,8 +5,9 @@
+ //! Every sending decision is the server's own. What a browser would do is modelled here, and
+ //! only that:
+ //!
+-//! - the publisher encodes at fixed bit rates (it does not adapt to its own uplink, so uplink
+-//!   runs publish voice only), sends voice with one redundant copy, and resends on request;
++//! - the publisher encodes at fixed bit rates (it does not adapt to its own uplink, so the
++//!   scorecard's uplink runs publish voice only; `upload_scorecard` publishes video too), sends
++//!   voice with one redundant copy, and resends on request, not twice within a round trip;
+ //! - the listener asks for resends through str0m on a 100 ms grid (str0m gives a packet up
+ //!   after five requests, or once a hundred newer ones are in; browsers try longer, so frozen
+ //!   video under heavy loss is on the pessimistic side), plays a voice frame if it arrives within
+@@ -30,8 +31,8 @@ mod net;
+ mod recover;
+ mod score;
+ 
+-use omnirtc_sim::LinkConfig;
+ use omnirtc_sim::profiles::{self, Action, Profile};
++use omnirtc_sim::{Fades, LinkConfig};
+ 
+ use score::Score;
+ pub(crate) use score::Tapped;
+@@ -672,6 +673,178 @@ fn a_gap_on_a_clean_link_does_not_shrink_the_picture() {
+     }
+ }
+ 
++/// Uplinks for the speaker: lossy, bursty, narrow, and both at once.
++fn uplinks() -> Vec<(&'static str, LinkConfig)> {
++    let base = |loss| LinkConfig {
++        loss,
++        jitter_us: 5_000,
++        ..LinkConfig::default()
++    };
++    let narrow = |rate_bps, loss| LinkConfig {
++        rate_bps: Some(rate_bps),
++        queue_us: 500_000,
++        ..base(loss)
++    };
++    let burst = named("burst", 1).link;
++    // Short outages: nothing gets through for this long, about this often.
++    let cuts = |good_us, bad_us| LinkConfig {
++        fades: Some(Fades {
++            good_us,
++            bad_us,
++            loss: 1.0,
++        }),
++        ..base(0.0)
++    };
++    vec![
++        ("cut300", cuts(5_000_000, 300_000)),
++        ("cut600", cuts(8_000_000, 600_000)),
++        ("clean", base(0.0)),
++        (
++            "reorder",
++            LinkConfig {
++                jitter_us: 30_000,
++                ..base(0.0)
++            },
++        ),
++        ("loss5", base(0.05)),
++        ("loss10", base(0.10)),
++        ("loss15", base(0.15)),
++        ("loss20", base(0.20)),
++        ("loss30", base(0.30)),
++        ("burst", burst.clone()),
++        ("80k", narrow(80_000, 0.0)),
++        ("80k+l10", narrow(80_000, 0.10)),
++        ("300k", narrow(300_000, 0.0)),
++        ("300k+l10", narrow(300_000, 0.10)),
++        ("1000k", narrow(1_000_000, 0.0)),
++        ("1000k+l10", narrow(1_000_000, 0.10)),
++        (
++            "1000k+burst",
++            LinkConfig {
++                fades: burst.fades,
++                ..narrow(1_000_000, 0.0)
++            },
++        ),
++    ]
++}
++
++/// What the speaker publishes. Most of a class has no screen shared, but its sender is there.
++#[derive(Debug, Clone, Copy, PartialEq)]
++enum Sends {
++    Voice,
++    Camera,
++    CameraAndScreen,
++}
++
++fn upload(
++    seconds: u64,
++    name: &'static str,
++    link: LinkConfig,
++    sends: Sends,
++    emergency: bool,
++    seed: u64,
++) -> Score {
++    let mut profile = named("clean", seconds);
++    profile.name = name;
++    profile.link = link;
++    let options = Options {
++        emergency,
++        ..Options::default()
++    };
++    let video = sends != Sends::Voice;
++    let mut net = net::Net::with_video(&profile, Side::Speaker, seed, options, video);
++    net.sharing = sends == Sends::CameraAndScreen;
++    net.run()
++}
++
++#[test]
++fn a_bad_upload_is_asked_for_sparingly_and_the_picture_still_moves() {
++    let run = |name: &str| {
++        let link = uplinks().into_iter().find(|u| u.0 == name).unwrap().1;
++        let runs = [1, 2, 3].map(|seed| {
++            let sends = Sends::CameraAndScreen;
++            upload(15, "upload", link.clone(), sends, false, seed)
++        });
++        Score::mean(&runs)
++    };
++    // Side by side: each is its own call on its own clock.
++    let [reordered, lossy, heavy, narrow] = std::thread::scope(|scope| {
++        ["reorder", "loss10", "loss20", "1000k"]
++            .map(|name| scope.spawn(move || run(name)))
++            .map(|case| case.join().expect("a run panicked"))
++    });
++    // Packets that are only late are not asked for.
++    assert!(reordered.requests_per_s < 1.0, "{reordered:?}");
++    // Nothing twice before an answer could have come, and the picture hardly stands.
++    assert!(lossy.requests_early_pct < 2.0, "{lossy:?}");
++    assert!(lossy.camera.unwrap().frozen_pct < 10.0, "{lossy:?}");
++    assert!(lossy.screen.unwrap().frozen_pct < 10.0, "{lossy:?}");
++    // At heavy loss the small layer is served: it comes through whole far more often.
++    assert!(heavy.camera.unwrap().frozen_pct < 30.0, "{heavy:?}");
++    // Asking never floods an uplink that the video already fills.
++    assert!(narrow.resent_pct < 40.0, "{narrow:?}");
++}
++
++#[test]
++fn a_screen_sender_with_nothing_to_send_does_not_lose_the_requests() {
++    let link = uplinks().into_iter().find(|u| u.0 == "loss10").unwrap().1;
++    let runs = [1, 2, 3].map(|seed| upload(15, "upload", link.clone(), Sends::Camera, false, seed));
++    let m = Score::mean(&runs);
++    assert!(m.camera.unwrap().frozen_pct < 10.0, "{m:?}");
++}
++
++/// The speaker's bad upload with camera and screen on (the publisher does not adapt), the same with
++/// emergency repair, with the camera alone, then with voice alone. `SCORE` and `SEEDS` as for the scorecard.
++#[test]
++#[ignore = "the upload scorecard: takes a while, prints instead of asserting"]
++fn upload_scorecard() {
++    let only = std::env::var("SCORE").ok().filter(|s| !s.is_empty());
++    let seeds: u64 = std::env::var("SEEDS")
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .unwrap_or(5);
++    println!(
++        "\nUP,sends,emergency,link,heard%,soon%,p95ms,cam_fps,cam_frozen%,screen_fps,screen_frozen%,asked/s,asked_early%,resent%,needless%,conflicts"
++    );
++    for (sends, emergency) in [
++        (Sends::CameraAndScreen, false),
++        (Sends::CameraAndScreen, true),
++        (Sends::Camera, false),
++        (Sends::Voice, false),
++    ] {
++        for (name, link) in uplinks() {
++            if only
++                .as_ref()
++                .is_some_and(|o| !o.split(',').any(|n| n == name))
++            {
++                continue;
++            }
++            let runs: Vec<Score> = (1..=seeds)
++                .map(|seed| upload(30, name, link.clone(), sends, emergency, seed))
++                .collect();
++            let m = Score::mean(&runs);
++            let v = |v: Option<score::Video>| {
++                v.map_or("-,-".into(), |v| {
++                    format!("{:.1},{:.1}", v.fps, v.frozen_pct)
++                })
++            };
++            println!(
++                "UP,{sends:?},{emergency},{name},{:.1},{:.1},{},{},{},{:.1},{:.1},{:.1},{:.1},{}",
++                m.heard_pct,
++                m.soon_pct,
++                m.p95_ms,
++                v(m.camera),
++                v(m.screen),
++                m.requests_per_s,
++                m.requests_early_pct,
++                m.resent_pct,
++                m.needless_pct,
++                m.conflicts,
++            );
++        }
++    }
++}
++
+ /// Everything, averaged over seeds; the longest silence and the slowest return are the worst seen.
+ #[test]
+ #[ignore = "the scorecard: takes a while, prints instead of asserting"]
+diff --git a/crates/omnirtc-sfu/src/proving/net.rs b/crates/omnirtc-sfu/src/proving/net.rs
+index 1b6ee36..2a950aa 100644
+--- a/crates/omnirtc-sfu/src/proving/net.rs
++++ b/crates/omnirtc-sfu/src/proving/net.rs
+@@ -12,6 +12,7 @@ use str0m::media::{
+     Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Simulcast, SimulcastLayer,
+ };
+ use str0m::net::{Protocol, Receive};
++use str0m::rtp::rtcp::Rtcp;
+ use str0m::rtp::{ExtensionValues, RawPacket, SeqNo, Ssrc};
+ use str0m::{Candidate, Event as RtcEvent, IceCreds, Input, Output, Rtc};
+ 
+@@ -52,6 +53,9 @@ const PATIENT_FOR_US: u64 = 60_000_000;
+ const LISTENER_TIMERS_US: u64 = 100_000;
+ /// libwebrtc asks for a keyframe when nothing has decoded for this long.
+ const STUCK_US: u64 = 3_000_000;
++/// libwebrtc does not resend a packet again within a round trip (here: the delay both ways),
++/// see its `RtpPacketHistory::VerifyRtt`; str0m answers every request.
++const PUBLISHER_ROUND_TRIP_US: u64 = 80_000;
+ 
+ struct Client {
+     rtc: Rtc,
+@@ -166,10 +170,26 @@ pub struct Net {
+     unasked: HashSet<Part>,
+     moved_us: Option<u64>,
+     asked_us: Option<u64>,
++    /// When the speaker was asked for each `(stream, number)`, and when it last sent it again.
++    asked: HashMap<(u32, u16), Vec<u64>>,
++    resent: HashMap<(u32, u16), u64>,
++    /// Whether the speaker's screen is shared; its sender is negotiated either way.
++    pub sharing: bool,
+ }
+ 
+ impl Net {
+     pub fn new(profile: &Profile, side: Side, seed: u64, options: Options) -> Self {
++        Self::with_video(profile, side, seed, options, side == Side::Listener)
++    }
++
++    /// As [`Net::new`], choosing whether the speaker publishes camera and screen as well.
++    pub fn with_video(
++        profile: &Profile,
++        side: Side,
++        seed: u64,
++        options: Options,
++        video: bool,
++    ) -> Self {
+         let mut net = Net {
+             room: Room::new(SERVER.parse().unwrap(), None, true),
+             clients: Vec::new(),
+@@ -206,10 +226,13 @@ impl Net {
+             unasked: HashSet::new(),
+             moved_us: None,
+             asked_us: None,
++            asked: HashMap::new(),
++            resent: HashMap::new(),
++            sharing: true,
+         };
+         net.room.set_video_parity(options.parity);
+         net.room.no_resends = !options.resends;
+-        net.join(SPEAKER, seed, side == Side::Listener);
++        net.join(SPEAKER, seed, video);
+         net.join(LISTENER, seed, false);
+         net
+     }
+@@ -346,6 +369,7 @@ impl Net {
+                 talks: true,
+             });
+         } else {
++            // Both ends negotiate the same numbers.
+             for params in rtc.codec_config().params() {
+                 let pt = *params.pt();
+                 match params.spec().codec {
+@@ -502,7 +526,7 @@ impl Net {
+         }
+         let mut api = self.clients[SPEAKER].rtc.direct_api();
+         for track in &mut self.tracks {
+-            if now_us < track.encoder.next_us {
++            if now_us < track.encoder.next_us || (track.rid.is_none() && !self.sharing) {
+                 continue;
+             }
+             let Some(stream) = api.stream_tx_by_mid(track.mid, track.rid) else {
+@@ -521,7 +545,13 @@ impl Net {
+                     (now_us * 9 / 100) as u32,
+                     now,
+                     i == last,
+-                    ExtensionValues::default(),
++                    // str0m stops naming the media once a stream is acknowledged, on its resends
++                    // too, so the server would never learn a layer's resend stream. Browsers
++                    // name it until that stream is acknowledged.
++                    ExtensionValues {
++                        mid: Some(track.mid),
++                        ..ExtensionValues::default()
++                    },
+                     true,
+                     payload,
+                 );
+@@ -532,6 +562,7 @@ impl Net {
+     /// One client takes what arrived and sends what it has.
+     fn client(&mut self, who: usize) {
+         let now = self.at();
++        let measuring = self.measuring();
+         let client = &mut self.clients[who];
+         for (_, (to, data)) in client.down.deliver(self.now_us) {
+             if to != client.public {
+@@ -557,15 +588,11 @@ impl Net {
+             client.rtc.handle_input(Input::Timeout(next)).unwrap();
+         }
+         let mut taps = Vec::new();
++        let mut transmits: Vec<Vec<u8>> = Vec::new();
+         loop {
+             match client.rtc.poll_output().unwrap() {
+                 Output::Timeout(_) => break,
+-                Output::Transmit(t) => {
+-                    let data = t.contents.to_vec();
+-                    client
+-                        .up
+-                        .send(self.now_us, data.len() + 28, (client.public, data));
+-                }
++                Output::Transmit(t) => transmits.push(t.contents.to_vec()),
+                 Output::Event(RtcEvent::Connected) => client.connected = true,
+                 Output::Event(RtcEvent::KeyframeRequest(request)) => {
+                     if let Some(moved) = self.moved_us {
+@@ -579,7 +606,35 @@ impl Net {
+                 }
+                 Output::Event(RtcEvent::RawPacket(raw)) => match *raw {
+                     RawPacket::RtpTx(header, bytes) => {
+-                        taps.push(Tapped::new(true, &header, &bytes));
++                        let tapped = Tapped::new(true, &header, &bytes);
++                        if who == SPEAKER
++                            && self.types.resend.contains(&tapped.pt)
++                            && let Some(&[high, low]) = tapped.payload.get(..2)
++                        {
++                            let key = (tapped.ssrc, u16::from_be_bytes([high, low]));
++                            if self
++                                .resent
++                                .get(&key)
++                                .is_some_and(|at| self.now_us - at < PUBLISHER_ROUND_TRIP_US)
++                            {
++                                // Its datagram came out just before this report of it.
++                                let ssrc = header.ssrc.to_be_bytes();
++                                let held = transmits.pop_if(|d| d.get(8..12) == Some(&ssrc[..]));
++                                assert!(held.is_some());
++                                continue;
++                            }
++                            self.resent.insert(key, self.now_us);
++                        }
++                        taps.push(tapped);
++                    }
++                    RawPacket::RtcpRx(Rtcp::Nack(nack)) if who == SPEAKER && measuring => {
++                        for entry in nack.reports.iter() {
++                            let more = (0..16).filter(|i| entry.blp & (1 << i) != 0);
++                            for seq in std::iter::once(0).chain(more.map(|i| i + 1)) {
++                                let key = (*nack.ssrc, entry.pid.wrapping_add(seq));
++                                self.asked.entry(key).or_default().push(self.now_us);
++                            }
++                        }
+                     }
+                     RawPacket::RtpRx(header, payload) => {
+                         taps.push(Tapped::received(&header, &payload));
+@@ -589,6 +644,12 @@ impl Net {
+                 Output::Event(_) => {}
+             }
+         }
++        let client = &mut self.clients[who];
++        for data in transmits {
++            client
++                .up
++                .send(self.now_us, data.len() + 28, (client.public, data));
++        }
+         for packet in taps {
+             if packet.sent {
+                 if who == SPEAKER && self.bad == SPEAKER && self.measuring() {
+@@ -916,10 +977,22 @@ impl Net {
+             .map(of)
+             .collect();
+         let (resent_pct, redundant_pct, needless_pct) = self.ledger.overhead();
+-        // With the speaker on the bad network only voice is published.
++        // How often the server asked, and how often again before an answer could have come.
++        let times: Vec<&Vec<u64>> = self.asked.values().collect();
++        let requests: usize = times.iter().map(|t| t.len()).sum();
++        let early: usize = times
++            .iter()
++            .map(|t| {
++                t.windows(2)
++                    .filter(|w| w[1] - w[0] < PUBLISHER_ROUND_TRIP_US)
++                    .count()
++            })
++            .sum();
++        let published = !self.tracks.is_empty();
+         let listener = self.bad == LISTENER;
+-        let video =
+-            |source| listener.then(|| Video::new(&self.viewer.shown, source, MEASURE_FROM_US, end));
++        let video = |source| {
++            published.then(|| Video::new(&self.viewer.shown, source, MEASURE_FROM_US, end))
++        };
+         // A frame of the base layer waited if any of its packets had to be asked for.
+         let mut frames: HashMap<(u8, u8, u32), bool> = HashMap::new();
+         for &(part, count) in &self.base {
+@@ -976,6 +1049,8 @@ impl Net {
+             asked_ms: self.asked_us.map(|us| us / 1_000),
+             conflicts: self.conflicts,
+             others,
++            requests_per_s: requests as f64 / (self.profile.duration_us as f64 / 1e6),
++            requests_early_pct: 100.0 * early as f64 / requests.max(1) as f64,
+         }
+     }
+ }
+diff --git a/crates/omnirtc-sfu/src/proving/score.rs b/crates/omnirtc-sfu/src/proving/score.rs
+index d4e8869..6fe6b6b 100644
+--- a/crates/omnirtc-sfu/src/proving/score.rs
++++ b/crates/omnirtc-sfu/src/proving/score.rs
+@@ -336,6 +336,10 @@ pub struct Score {
+     pub others: Vec<(f64, u64, u64)>,
+     /// Frames that arrived from every other microphone, spoken into or not.
+     pub arrived: Vec<usize>,
++    /// Packets the server asked the speaker to send again, and the share of those requests that
++    /// came before an answer to the one before could have.
++    pub requests_per_s: f64,
++    pub requests_early_pct: f64,
+ }
+ 
+ pub const CSV_HEADER: &str = "side,profile,seeds,heard_pct,silence_ms,p95_ms,cam_fps,cam_high_pct,\
+@@ -405,6 +409,8 @@ impl Score {
+             cam_delay_ms: present(|r| r.cam_delay_ms.map(|ms| ms as f64)).map(|ms| ms as u64),
+             others: Vec::new(),
+             arrived: Vec::new(),
++            requests_per_s: mean(|r| r.requests_per_s),
++            requests_early_pct: mean(|r| r.requests_early_pct),
+         }
+     }
+ 
+diff --git a/crates/omnirtc-sfu/src/room.rs b/crates/omnirtc-sfu/src/room.rs
+index 51aaebd..336ff6b 100644
+--- a/crates/omnirtc-sfu/src/room.rs
++++ b/crates/omnirtc-sfu/src/room.rs
+@@ -15,6 +15,7 @@ use omnirtc_core::path::{KEEPALIVE, is_binding_success, parse_binding_request};
+ use omnirtc_core::ration::Plan;
+ use omnirtc_core::red::{self, Frame};
+ use omnirtc_core::repair::{Priority as Repair, Purpose};
++use omnirtc_core::request::Arrived;
+ use omnirtc_core::video::{VideoInfo, parse_h264, parse_vp8, rewrite_vp8};
+ use str0m::format::{Codec, PayloadParams};
+ use str0m::media::{MediaKind, Mid};
+@@ -271,6 +272,8 @@ impl Room {
+             now,
+         )?;
+         let ufrag = peer.local_ufrag();
++        peer.requests
++            .set_emergency(self.emergency || self.emergency_everywhere);
+         self.peers.insert(id.to_string(), peer);
+         self.apply_emergency();
+         self.changed = true;
+@@ -322,6 +325,7 @@ impl Room {
+         let on = self.emergency || self.emergency_everywhere;
+         for peer in self.peers.values_mut() {
+             peer.budget.set_emergency(on);
++            peer.requests.set_emergency(on);
+             peer.metrics.emergency_repair = on;
+         }
+     }
+@@ -550,7 +554,9 @@ impl Room {
+                 out.events.push(offer);
+             }
+             let flushed = flush_voices(peer, now);
+-            if flushed || !peer.pacer.is_empty() || now >= peer.next_timeout {
++            // Here, where everything that has arrived is accounted for, not between packets.
++            let asked = peer.ask_for_resends(now);
++            if asked || flushed || !peer.pacer.is_empty() || now >= peer.next_timeout {
+                 due.push(id.clone());
+             }
+             if peer.connected
+@@ -1173,6 +1179,21 @@ impl Room {
+             return;
+         };
+         publisher.traffic.bytes[1] += packet.payload.len() as u64;
++        let ssrc = *packet.header.ssrc;
++        publisher.watch_stream(ssrc, source.2, layer);
++        publisher.requests.received(
++            ssrc,
++            Arrived {
++                rank: layer,
++                seq: *packet.seq_no,
++                timestamp: packet.header.timestamp,
++                frame_start: info.frame_start,
++                keyframe: info.keyframe,
++                tid: info.tid,
++                bytes: packet.payload.len(),
++            },
++            now,
++        );
+         publisher
+             .meters
+             .entry((source.2, layer))
+@@ -1376,6 +1397,7 @@ impl Room {
+         let mut costs: HashMap<Publication, (bool, Vec<(Layer, u64)>)> = HashMap::new();
+         for (id, peer) in &mut self.peers {
+             peer.meters.retain(|_, meter| meter.alive(now));
++            let heavy_loss = peer.requests.heavy_loss(now);
+             for &mid in peer.inbound.keys() {
+                 let mut options = Vec::new();
+                 let newest = (0..3)
+@@ -1393,6 +1415,11 @@ impl Room {
+                         );
+                     }
+                 }
++                // A large picture is many packets a frame: at heavy loss on the way up only
++                // the smallest layer comes through whole often enough.
++                if heavy_loss && let Some(smallest) = options.first().map(|o| o.0.spatial) {
++                    options.retain(|o| o.0.spatial == smallest);
++                }
+                 if !options.is_empty() {
+                     let favoured = peer.spotlight || speaker.as_deref() == Some(id);
+                     costs.insert(
+@@ -1563,6 +1590,32 @@ impl Room {
+                 peer.request_keyframe(mid, layer, now);
+             }
+         }
++        self.mark_unwatched();
++    }
++
++    /// Which published layers nobody takes or waits for.
++    fn mark_unwatched(&mut self) {
++        let watched: HashSet<(Publication, u8)> = self
++            .peers
++            .values()
++            .flat_map(|peer| &peer.subscriptions)
++            .flat_map(|(source, sub)| {
++                [sub.forward.current(), sub.forward.keyframe_wanted()]
++                    .into_iter()
++                    .flatten()
++                    .map(move |rank| (source.clone(), rank))
++            })
++            .collect();
++        for (id, peer) in &mut self.peers {
++            peer.unwatched = peer
++                .video_streams
++                .values()
++                .filter(|&&(mid, rank)| {
++                    !watched.contains(&((id.as_str().into(), peer.generation, mid), rank))
++                })
++                .copied()
++                .collect();
++        }
+     }
+ 
+     fn report_speakers(&mut self, now: Instant, out: &mut Out) {
+diff --git a/crates/omnirtc-sfu/src/tests.rs b/crates/omnirtc-sfu/src/tests.rs
+index 19133fb..6fb2e33 100644
+--- a/crates/omnirtc-sfu/src/tests.rs
++++ b/crates/omnirtc-sfu/src/tests.rs
+@@ -236,6 +236,31 @@ impl Net {
+     }
+ }
+ 
++#[test]
++fn the_server_does_not_tell_the_browser_to_wait_with_nominating() {
++    // Chrome nominates a path with its first check unless the other side calls itself
++    // ice-lite, and no DTLS answer can leave before a path is nominated.
++    let mut net = Net::new();
++    net.join("a");
++    net.join("b");
++    net.run(Duration::from_secs(1));
++    net.room.subscribe("b").unwrap();
++    net.run(Duration::from_millis(200));
++    assert!(!net.offers.is_empty());
++    for (_, sdp) in &net.offers {
++        assert!(!sdp.contains("a=ice-lite"), "{sdp}");
++    }
++    let mut rtc = Rtc::builder().build(net.now);
++    let mut api = rtc.sdp_api();
++    api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
++    let (offer, _pending) = api.apply().unwrap();
++    net.room
++        .add_peer("c", Permissions::all(), false, net.now)
++        .unwrap();
++    let answer = net.room.accept_offer("c", &offer.to_sdp_string()).unwrap();
++    assert!(!answer.contains("a=ice-lite"), "{answer}");
++}
++
+ #[test]
+ fn voice_reaches_a_listener_and_survives_a_move_to_another_address() {
+     let mut net = Net::new();

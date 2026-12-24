@@ -32,6 +32,21 @@ cargo test --workspace
 cd packages/client && npm test
 ```
 
+## Measuring
+
+Two scorecards run the real decision code over the simulator's named network profiles on a virtual clock, and print CSV lines for comparing before and after.
+
+```sh
+# The media server between WebRTC stacks: voice, camera, screen share, estimate, repair overhead.
+cargo test --release -p omnirtc-sfu scorecard -- --ignored --nocapture
+# The browser's own voice channel (error correction, jitter buffer, protection level).
+node packages/client/scorecard/voice.js
+```
+
+`SCORE=loss10,mobile` and `SEEDS=3` narrow the first; the second takes the profiles as an argument and `SEEDS` too. What the first models of a browser, and leaves out, is described in [its module](crates/omnirtc-sfu/src/proving/mod.rs).
+
+The second repeats exactly. The first does not quite: str0m draws random stream ids, which changes the order of packets sent in the same millisecond. Over its 10 seeds, voice heard repeats within a point; frozen video can move by about 10 points and resent bytes by 8 on the worst profiles.
+
 ## License
 
 [Apache License 2.0](LICENSE)

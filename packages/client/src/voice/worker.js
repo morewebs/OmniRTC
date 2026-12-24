@@ -10,7 +10,6 @@ const packer = new Encoder(Math.floor(Math.random() * 65536));
 const speakers = new Map();
 const mids = new Map();
 const counts = { sent: 0, spare: 0, unprotected: 0, media: 0, relay: 0, plain: 0 };
-const trace = { sent: {}, got: {}, played: {} };
 let level = controller.level;
 let encoder = null; // only for when the media path produces nothing
 let relaying = false;
@@ -44,12 +43,12 @@ function protect(frame) {
   if (packedAt && now - packedAt > 200) packer.seq = (packer.seq + Math.round((now - packedAt) / 20)) & 0xffff;
   packedAt = now;
   counts.sent++;
+  controller.frameBytes = (controller.frameBytes ?? frame.length) * 0.98 + frame.length * 0.02;
   // Only single-frame packets can carry the extra data; anything else goes out as it is.
   if ((frame[0] & 3) !== 0) {
     counts.unprotected++;
     return frame;
   }
-  trace.sent[packer.seq] = performance.timeOrigin + now;
   const packet = packer.pack(frame, level.repairs, level.window);
   if (relaying) postMessage({ type: 'relay', packet });
   return packet;
@@ -109,7 +108,6 @@ function pull(id) {
   const next = s.buffer.pull(performance.now());
   if (next.action === 'idle') return give(id, null);
   if (next.action === 'play') {
-    trace.played[next.data.seqNo] = performance.timeOrigin + performance.now();
     s.ops.push({ decode: true, stretch: next.stretch });
     s.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: (s.stamp += 20000), data: next.data }));
   } else {
@@ -124,8 +122,6 @@ function receive(id, packet, path) {
   counts[path]++;
   const now = performance.now();
   for (const f of s.fec.push(packet)) {
-    trace.got[f.seq & 0xffff] = performance.timeOrigin + now;
-    f.frame.seqNo = f.seq & 0xffff;
     s.buffer.push(f.seq, f.frame, now, { rebuilt: f.rebuilt, frameMs: opusFrameMs(f.frame[0]) });
   }
 }
@@ -144,7 +140,7 @@ const handlers = {
   ports: ({ capturePort, playoutPort }) => {
     capturePort.onmessage = ({ data }) => capture(data);
     playout = playoutPort;
-    playout.onmessage = ({ data }) => { const s = speakers.get(data.id); if (s) s.maxQueued = Math.max(s.maxQueued || 0, data.queued); pull(data.id); };
+    playout.onmessage = ({ data }) => pull(data.id);
     for (const id of speakers.keys()) playout.postMessage({ id });
   },
   relaying: ({ on }) => { relaying = on; },
@@ -153,10 +149,9 @@ const handlers = {
   speaker: ({ mid, id }) => { mids.set(mid, id); },
   stats: () => postMessage({
     type: 'stats',
-    trace,
     counts,
     level,
-    speakers: Object.fromEntries([...speakers].map(([id, s]) => [id, { ...s.buffer.stats, delayTarget: Math.round(s.buffer.target), delay: Math.round(s.buffer.delay), maxQueued: s.maxQueued, ops: s.ops.length, ctxDelay: s.buffer.frames.size }])),
+    speakers: Object.fromEntries([...speakers].map(([id, s]) => [id, { ...s.buffer.stats, delayTarget: Math.round(s.buffer.target) }])),
   }),
 };
 onmessage = ({ data }) => handlers[data.type](data);

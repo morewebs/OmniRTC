@@ -47,7 +47,10 @@ pub struct Allocator<K> {
 
 impl<K> Default for Allocator<K> {
     fn default() -> Self {
-        Allocator { states: HashMap::new(), last_raise: None }
+        Allocator {
+            states: HashMap::new(),
+            last_raise: None,
+        }
     }
 }
 
@@ -70,7 +73,12 @@ fn plan<K>(sources: &[Source<K>], budget: u64) -> Vec<Option<usize>> {
             at += 1;
         }
     };
-    let of = |priority| order.iter().copied().filter(move |&i| sources[i].priority == priority);
+    let of = |priority| {
+        order
+            .iter()
+            .copied()
+            .filter(move |&i| sources[i].priority == priority)
+    };
     // Everyone alive before anyone gets better, except that the share gets its detail before
     // the other cameras appear.
     for i in of(Priority::Share).chain(of(Priority::Speaker)) {
@@ -89,27 +97,41 @@ fn plan<K>(sources: &[Source<K>], budget: u64) -> Vec<Option<usize>> {
 }
 
 impl<K: Clone + Eq + Hash> Allocator<K> {
-    pub fn allocate(&mut self, sources: &[Source<K>], budget: u64, now: Instant) -> Vec<(K, Option<Layer>)> {
-        self.states.retain(|key, _| sources.iter().any(|s| s.key == *key));
+    pub fn allocate(
+        &mut self,
+        sources: &[Source<K>],
+        budget: u64,
+        now: Instant,
+    ) -> Vec<(K, Option<Layer>)> {
+        self.states
+            .retain(|key, _| sources.iter().any(|s| s.key == *key));
         let cost = |source: &Source<K>, layer: Option<Layer>| -> u64 {
             layer.map_or(0, |layer| {
                 source
                     .options
                     .iter()
-                    .filter(|(l, _)| l.spatial < layer.spatial || (l.spatial == layer.spatial && l.temporal <= layer.temporal))
+                    .filter(|(l, _)| {
+                        l.spatial < layer.spatial
+                            || (l.spatial == layer.spatial && l.temporal <= layer.temporal)
+                    })
                     .map(|(_, bps)| *bps)
                     .next_back()
                     .unwrap_or_else(|| source.options.first().map_or(0, |o| o.1))
             })
         };
-        let spent: u64 = sources.iter().map(|s| cost(s, self.states.get(&s.key).and_then(|st| st.layer))).sum();
+        let spent: u64 = sources
+            .iter()
+            .map(|s| cost(s, self.states.get(&s.key).and_then(|st| st.layer)))
+            .sum();
         // Keep what runs while it roughly fits; otherwise replan into the budget.
         let over = spent > budget + budget / 10;
         let target = plan(sources, budget);
         // Steps up are planned with headroom.
         let roomy = plan(sources, budget - budget / 10);
         let mut used = spent;
-        let may_raise = self.last_raise.is_none_or(|at| now.duration_since(at) > Duration::from_secs(1));
+        let may_raise = self
+            .last_raise
+            .is_none_or(|at| now.duration_since(at) > Duration::from_secs(1));
         let mut raised = false;
         let mut order: Vec<usize> = (0..sources.len()).collect();
         order.sort_by_key(|&i| sources[i].priority);
@@ -127,13 +149,22 @@ impl<K: Clone + Eq + Hash> Allocator<K> {
             let layer_at = |pick: Option<usize>| pick.map(|at| source.options[at].0);
             let wanted = layer_at(target[i]);
             let mut next = current;
-            if fresh {
-                next = wanted;
-                used += cost(source, next);
-            } else if over && cost(source, wanted) < cost(source, current) || over && wanted.is_none() {
+            // The publisher stopped sending this layer, on a weak uplink the sharp one goes first.
+            // Waiting for it would freeze the picture while a smaller one is there.
+            let gone =
+                current.is_some_and(|c| source.options.iter().all(|(l, _)| l.spatial != c.spatial));
+            if fresh || gone {
                 next = wanted;
                 used = used - cost(source, current) + cost(source, next);
-                if state.raised_at.is_some_and(|at| now.duration_since(at) < FAILED_WITHIN) {
+            } else if over && cost(source, wanted) < cost(source, current)
+                || over && wanted.is_none()
+            {
+                next = wanted;
+                used = used - cost(source, current) + cost(source, next);
+                if state
+                    .raised_at
+                    .is_some_and(|at| now.duration_since(at) < FAILED_WITHIN)
+                {
                     state.hold = (state.hold * 2).min(MAX_HOLD);
                 } else {
                     state.hold = FIRST_HOLD;
@@ -163,7 +194,11 @@ impl<K: Clone + Eq + Hash> Allocator<K> {
             state.layer = next;
             out[i] = next;
         }
-        sources.iter().zip(out).map(|(s, layer)| (s.key.clone(), layer)).collect()
+        sources
+            .iter()
+            .zip(out)
+            .map(|(s, layer)| (s.key.clone(), layer))
+            .collect()
     }
 }
 
@@ -176,17 +211,35 @@ mod tests {
     }
 
     fn camera(key: u32, priority: Priority) -> Source<u32> {
-        let options = vec![(layer(0, 0), 60_000), (layer(0, 2), 110_000), (layer(1, 2), 600_000)];
-        Source { key, priority, options }
+        let options = vec![
+            (layer(0, 0), 60_000),
+            (layer(0, 2), 110_000),
+            (layer(1, 2), 600_000),
+        ];
+        Source {
+            key,
+            priority,
+            options,
+        }
     }
 
     fn class() -> Vec<Source<u32>> {
         let share = Source {
             key: 0,
             priority: Priority::Share,
-            options: vec![(layer(0, 0), 250_000), (layer(0, 1), 400_000), (layer(0, 2), 600_000)],
+            options: vec![
+                (layer(0, 0), 250_000),
+                (layer(0, 1), 400_000),
+                (layer(0, 2), 600_000),
+            ],
         };
-        vec![camera(4, Priority::Camera), share, camera(1, Priority::Speaker), camera(2, Priority::Camera), camera(3, Priority::Camera)]
+        vec![
+            camera(4, Priority::Camera),
+            share,
+            camera(1, Priority::Speaker),
+            camera(2, Priority::Camera),
+            camera(3, Priority::Camera),
+        ]
     }
 
     fn of(result: &[(u32, Option<Layer>)], key: u32) -> Option<Layer> {
@@ -197,7 +250,6 @@ mod tests {
     fn share_first_then_everyone_alive() {
         let result = Allocator::default().allocate(&class(), 900_000, Instant::now());
         assert_eq!(of(&result, 0), Some(layer(0, 2)));
-        assert_eq!(of(&result, 1), Some(layer(0, 0)).filter(|_| false).or(of(&result, 1)));
         for key in 1..=4 {
             assert!(of(&result, key).is_some(), "{result:?}");
         }
@@ -209,10 +261,34 @@ mod tests {
     }
 
     #[test]
+    fn takes_what_is_still_sent_when_the_layer_in_use_stops() {
+        let start = Instant::now();
+        let mut allocator = Allocator::default();
+        let mut camera = camera(1, Priority::Camera);
+        let run = |allocator: &mut Allocator<u32>, camera: &Source<u32>, ms| {
+            let at = start + Duration::from_millis(ms);
+            of(
+                &allocator.allocate(std::slice::from_ref(camera), 2_000_000, at),
+                1,
+            )
+        };
+        assert_eq!(run(&mut allocator, &camera, 0), Some(layer(1, 2)));
+        let sharp = camera.options.pop().unwrap();
+        assert_eq!(run(&mut allocator, &camera, 200), Some(layer(0, 2)));
+        camera.options.push(sharp);
+        assert_eq!(run(&mut allocator, &camera, 2_000), Some(layer(1, 2)));
+    }
+
+    #[test]
     fn steps_down_at_once_and_does_not_flap() {
         let start = Instant::now();
         let mut allocator = Allocator::default();
-        let total = |r: &[(u32, Option<Layer>)]| r.iter().filter_map(|(_, l)| *l).map(|l| u32::from(l.spatial) * 10 + u32::from(l.temporal) + 1).sum::<u32>();
+        let total = |r: &[(u32, Option<Layer>)]| {
+            r.iter()
+                .filter_map(|(_, l)| *l)
+                .map(|l| u32::from(l.spatial) * 10 + u32::from(l.temporal) + 1)
+                .sum::<u32>()
+        };
         allocator.allocate(&class(), 2_000_000, start);
         let low = allocator.allocate(&class(), 500_000, start + Duration::from_millis(200));
         assert!(of(&low, 0).unwrap().temporal < 2);
@@ -220,8 +296,16 @@ mod tests {
         let mut changes = 0;
         let mut last = total(&low);
         for tick in 1..600u64 {
-            let budget = if (tick / 5) % 2 == 0 { 900_000 } else { 780_000 };
-            let now = total(&allocator.allocate(&class(), budget, start + Duration::from_millis(200 + tick * 200)));
+            let budget = if (tick / 5) % 2 == 0 {
+                900_000
+            } else {
+                780_000
+            };
+            let now = total(&allocator.allocate(
+                &class(),
+                budget,
+                start + Duration::from_millis(200 + tick * 200),
+            ));
             changes += u32::from(now != last);
             last = now;
         }
@@ -229,8 +313,12 @@ mod tests {
         // Room again: it comes back one step at a time.
         let mut result = Vec::new();
         for tick in 0..200u64 {
-            result = allocator.allocate(&class(), 4_000_000, start + Duration::from_secs(300 + tick));
+            result =
+                allocator.allocate(&class(), 4_000_000, start + Duration::from_secs(300 + tick));
         }
-        assert!((1..=4).all(|key| of(&result, key) == Some(layer(1, 2))), "{result:?}");
+        assert!(
+            (1..=4).all(|key| of(&result, key) == Some(layer(1, 2))),
+            "{result:?}"
+        );
     }
 }

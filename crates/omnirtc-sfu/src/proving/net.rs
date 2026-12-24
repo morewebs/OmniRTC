@@ -1,0 +1,657 @@
+//! The call itself: two str0m clients and the room, a millisecond at a time.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use omnirtc_sim::profiles::{Action, Profile};
+use omnirtc_sim::{LinkConfig, Pipe};
+use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::format::Codec;
+use str0m::media::{
+    Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Simulcast, SimulcastLayer,
+};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{ExtensionValues, RawPacket, SeqNo, Ssrc};
+use str0m::{Candidate, Event as RtcEvent, IceCreds, Input, Output, Rtc};
+
+use super::Side;
+use super::media::{self, CAMERA, Encoder, SCREEN, Viewer, Voice};
+use super::score::{self, Ledger, Score, Tapped, Types, Unit, Video};
+use crate::peer::{RED_PT, add_red};
+use crate::room::Out;
+use crate::{Event, Permissions, Room};
+
+const SERVER: &str = "192.0.2.1:4000";
+const SPEAKER: usize = 0;
+const LISTENER: usize = 1;
+const NAMES: [&str; 2] = ["a", "b"];
+const STEP_US: u64 = 1_000;
+/// How often the real server ticks its rooms.
+const TICK_US: u64 = 5_000;
+/// The call settles on a clean network, then meets the profile, then is measured.
+const PROFILE_FROM_US: u64 = 2_000_000;
+const MEASURE_FROM_US: u64 = PROFILE_FROM_US + 5_000_000;
+/// `MediaConnection`: silence that means the path is dead, the time between attempts, and the
+/// caution after a path that was only late.
+const SILENT_US: u64 = 250_000;
+const RETRY_US: u64 = 1_200_000;
+const PATIENT_SILENT_US: u64 = 2_500_000;
+const PATIENT_FOR_US: u64 = 60_000_000;
+/// str0m repeats a resend request every 33 ms, five times, however long the round trip is; a
+/// browser asks about once per round trip. So the listener's timers run on this grid, which is
+/// also how often browsers send transport feedback.
+const LISTENER_TIMERS_US: u64 = 100_000;
+/// libwebrtc asks for a keyframe when nothing has decoded for this long.
+const STUCK_US: u64 = 3_000_000;
+
+struct Client {
+    rtc: Rtc,
+    /// The address of the candidate its stack knows.
+    local: SocketAddr,
+    /// Where it really is: changes when it moves to another network.
+    public: SocketAddr,
+    up: Pipe<(SocketAddr, Vec<u8>)>,
+    down: Pipe<(SocketAddr, Vec<u8>)>,
+    connected: bool,
+    heard_us: u64,
+    restarted_us: u64,
+    /// The address it gave up on, until something arrives again.
+    gave_up: Option<SocketAddr>,
+    patient_until_us: u64,
+}
+
+impl Client {
+    /// An ICE restart: a new username, and on another network a new candidate, which is checked
+    /// at once. (To str0m's stack the old address would otherwise stay the one to use.)
+    fn restart(&mut self) {
+        let mut api = self.rtc.direct_api();
+        api.set_local_ice_credentials(IceCreds::new());
+        if self.public != self.local {
+            api.invalidate_candidate(&candidate(self.local));
+            self.local = self.public;
+            self.rtc.add_local_candidate(candidate(self.local));
+        }
+    }
+}
+
+fn candidate(addr: SocketAddr) -> Candidate {
+    Candidate::host(addr, Protocol::Udp).unwrap()
+}
+
+/// One outgoing RTP stream of the speaker.
+struct Track {
+    mid: Mid,
+    rid: Option<Rid>,
+    seq: u64,
+    encoder: Encoder,
+}
+
+/// One incoming video stream of the listener.
+#[derive(Default)]
+struct Incoming {
+    source: u8,
+    first_us: u64,
+    last_us: u64,
+    decoded_us: Option<u64>,
+    asked_us: u64,
+}
+
+pub struct Net {
+    room: Room,
+    clients: Vec<Client>,
+    profile: Profile,
+    /// Who is on the bad network.
+    bad: usize,
+    start: Instant,
+    now_us: u64,
+    types: Types,
+
+    audio: Mid,
+    audio_seq: u64,
+    voice: Voice,
+    tracks: Vec<Track>,
+
+    viewer: Viewer,
+    incoming: HashMap<u32, Incoming>,
+    /// `(number, when)` of every voice frame spoken, and when each was first received.
+    spoken: Vec<(u32, u64)>,
+    heard: HashMap<u32, u64>,
+    ledger: Ledger,
+    /// Which unit each of the listener's sequence numbers carried.
+    numbers: HashMap<(u32, u16), Unit>,
+    conflicts: usize,
+    /// Sum and count of estimate samples, and of their ratios to the link's rate.
+    estimate: (f64, u32),
+    ratio: (f64, u32),
+    /// When the network last came back or changed, and how long voice took to follow.
+    restored_us: Option<u64>,
+    back_us: Option<u64>,
+}
+
+impl Net {
+    pub fn new(profile: &Profile, side: Side, seed: u64) -> Self {
+        let mut net = Net {
+            room: Room::new(SERVER.parse().unwrap(), None, true),
+            clients: Vec::new(),
+            profile: profile.clone(),
+            bad: match side {
+                Side::Speaker => SPEAKER,
+                Side::Listener => LISTENER,
+            },
+            start: Instant::now(),
+            now_us: 0,
+            types: Types::default(),
+            audio: Mid::from("-"),
+            audio_seq: 0,
+            voice: Voice::default(),
+            tracks: Vec::new(),
+            viewer: Viewer::default(),
+            incoming: HashMap::new(),
+            spoken: Vec::new(),
+            heard: HashMap::new(),
+            ledger: Ledger::default(),
+            numbers: HashMap::new(),
+            conflicts: 0,
+            estimate: (0.0, 0),
+            ratio: (0.0, 0),
+            restored_us: None,
+            back_us: None,
+        };
+        net.join(SPEAKER, seed, side == Side::Listener);
+        net.join(LISTENER, seed, false);
+        net
+    }
+
+    /// Join offering a voice track, and camera and screen if `video`.
+    fn join(&mut self, who: usize, seed: u64, video: bool) {
+        let local: SocketAddr = format!("198.51.100.{}:5000", who + 1).parse().unwrap();
+        let mut config = Rtc::builder().set_rtp_mode(true).enable_raw_packets(true);
+        config.codec_config().add_config(
+            RED_PT.into(),
+            None,
+            Codec::Unknown,
+            str0m::media::Frequency::FORTY_EIGHT_KHZ,
+            Some(2),
+            Default::default(),
+        );
+        let mut rtc = config.build(self.start);
+        rtc.add_local_candidate(candidate(local));
+        let name = NAMES[who];
+        self.room
+            .add_peer(name, Permissions::all(), false, self.start)
+            .unwrap();
+        let mut api = rtc.sdp_api();
+        let audio = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let mut videos = Vec::new();
+        if video {
+            let mut layers = Simulcast::new();
+            layers.add_send_layer(SimulcastLayer::new("l"));
+            layers.add_send_layer(SimulcastLayer::new("h"));
+            let camera = api.add_media(
+                MediaKind::Video,
+                Direction::SendOnly,
+                None,
+                None,
+                Some(layers),
+            );
+            let screen = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+            videos = vec![camera, screen];
+        }
+        let (offer, pending) = api.apply().unwrap();
+        if let [camera, screen] = videos[..] {
+            self.room.mark_screen_share_mid(name, &screen.to_string());
+            let track = |mid, rid: Option<&str>, encoder| Track {
+                mid,
+                rid: rid.map(Rid::from),
+                seq: 0,
+                encoder,
+            };
+            // The bit rates, frame rates and layers `MediaConnection` asks the browser for.
+            self.tracks = vec![
+                track(
+                    camera,
+                    Some("l"),
+                    Encoder::new(CAMERA, 0, 120_000, 15, &[0, 1]),
+                ),
+                track(
+                    camera,
+                    Some("h"),
+                    Encoder::new(CAMERA, 2, 600_000, 24, &[0, 1]),
+                ),
+                track(
+                    screen,
+                    None,
+                    Encoder::new(SCREEN, 0, 600_000, 10, &[0, 2, 1, 2]),
+                ),
+            ];
+        }
+        let answer = self
+            .room
+            .accept_offer(name, &add_red(&offer.to_sdp_string()))
+            .unwrap();
+        rtc.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
+            .unwrap();
+        if who == SPEAKER {
+            self.audio = audio;
+        } else {
+            for params in rtc.codec_config().params() {
+                let pt = *params.pt();
+                match params.spec().codec {
+                    Codec::Opus => self.types.opus = pt,
+                    Codec::Unknown => self.types.red = pt,
+                    _ => {
+                        if let Some(resend) = params.resend() {
+                            self.types.video.push(pt);
+                            self.types.resend.push(*resend);
+                        }
+                    }
+                }
+            }
+        }
+        let seed = seed * 8 + who as u64 * 2;
+        self.clients.push(Client {
+            rtc,
+            local,
+            public: local,
+            up: Pipe::new(LinkConfig::default(), seed),
+            down: Pipe::new(LinkConfig::default(), seed + 1),
+            connected: false,
+            heard_us: 0,
+            restarted_us: 0,
+            gave_up: None,
+            patient_until_us: 0,
+        });
+    }
+
+    fn at(&self) -> Instant {
+        self.start + Duration::from_micros(self.now_us)
+    }
+
+    pub fn run(mut self) -> Score {
+        let end = MEASURE_FROM_US + self.profile.duration_us;
+        let steps = std::mem::take(&mut self.profile.steps);
+        let mut steps = steps.into_iter().peekable();
+        let mut subscribed = false;
+        // A second more so that what was sent last can still arrive.
+        while self.now_us < end + 1_000_000 {
+            self.now_us += STEP_US;
+            if self.now_us == PROFILE_FROM_US {
+                self.set_link(self.profile.link.clone());
+            }
+            while let Some((_, action)) =
+                steps.next_if(|(at, _)| MEASURE_FROM_US + at <= self.now_us)
+            {
+                self.apply(action);
+            }
+            if !subscribed && self.clients.iter().all(|c| c.connected) {
+                self.room.subscribe(NAMES[LISTENER]).unwrap();
+                subscribed = true;
+            }
+            self.publish();
+            for who in [SPEAKER, LISTENER] {
+                self.client(who);
+            }
+            self.server();
+            if self.now_us.is_multiple_of(100_000) {
+                self.watch(end);
+            }
+        }
+        self.score(end)
+    }
+
+    fn set_link(&mut self, config: LinkConfig) {
+        let client = &mut self.clients[self.bad];
+        client.up.link.config = config.clone();
+        client.down.link.config = config;
+    }
+
+    fn apply(&mut self, action: Action) {
+        let client = &mut self.clients[self.bad];
+        match action {
+            Action::Set(config) => self.set_link(config),
+            Action::Down => (client.up.link.down, client.down.link.down) = (true, true),
+            Action::Up => {
+                (client.up.link.down, client.down.link.down) = (false, false);
+                self.restored_us = Some(self.now_us);
+            }
+            Action::NewPath => {
+                client.public = "203.0.113.7:6000".parse().unwrap();
+                // What was on its way over the old network is gone.
+                for pipe in [&mut client.up, &mut client.down] {
+                    pipe.deliver(u64::MAX - 1);
+                }
+                self.restored_us = Some(self.now_us);
+            }
+        }
+    }
+
+    /// The speaker's microphone, camera and screen.
+    fn publish(&mut self) {
+        let now = self.at();
+        let now_us = self.now_us;
+        if !self.clients[SPEAKER].connected {
+            return;
+        }
+        let mut api = self.clients[SPEAKER].rtc.direct_api();
+        if now_us.is_multiple_of(20_000)
+            && let Some(stream) = api.stream_tx_by_mid(self.audio, None)
+        {
+            let n = (now_us / 20_000) as u32;
+            let (timestamp, payload) = self.voice.packet(self.types.opus, n);
+            self.spoken.push((n, now_us));
+            self.audio_seq += 1;
+            let ext = ExtensionValues {
+                audio_level: Some(-20),
+                voice_activity: Some(true),
+                ..ExtensionValues::default()
+            };
+            let _ = stream.write_rtp(
+                self.types.red.into(),
+                SeqNo::from(self.audio_seq),
+                timestamp,
+                now,
+                false,
+                ext,
+                false,
+                payload,
+            );
+        }
+        for track in &mut self.tracks {
+            if now_us < track.encoder.next_us {
+                continue;
+            }
+            let Some(stream) = api.stream_tx_by_mid(track.mid, track.rid) else {
+                continue;
+            };
+            if track.seq == 0 {
+                stream.set_rtx_cache(1_024, Duration::from_secs(3), None);
+            }
+            let payloads = track.encoder.frame(now_us);
+            let last = payloads.len() - 1;
+            for (i, payload) in payloads.into_iter().enumerate() {
+                track.seq += 1;
+                let _ = stream.write_rtp(
+                    self.types.video[0].into(),
+                    SeqNo::from(track.seq),
+                    (now_us * 9 / 100) as u32,
+                    now,
+                    i == last,
+                    ExtensionValues::default(),
+                    true,
+                    payload,
+                );
+            }
+        }
+    }
+
+    /// One client takes what arrived and sends what it has.
+    fn client(&mut self, who: usize) {
+        let now = self.at();
+        let client = &mut self.clients[who];
+        for (_, (to, data)) in client.down.deliver(self.now_us) {
+            if to != client.public {
+                continue;
+            }
+            client.heard_us = self.now_us;
+            // Keepalives are not anything a client's stack parses.
+            if let Ok(receive) = Receive::new(
+                Protocol::Udp,
+                SERVER.parse().unwrap(),
+                client.local,
+                &data[..],
+            ) {
+                let _ = client.rtc.handle_input(Input::Receive(now, receive));
+            }
+        }
+        // str0m also runs its timers on every receive, unless they have been run ahead.
+        if who != LISTENER || !client.connected {
+            client.rtc.handle_input(Input::Timeout(now)).unwrap();
+        } else if self.now_us.is_multiple_of(LISTENER_TIMERS_US) {
+            let next = now + Duration::from_micros(LISTENER_TIMERS_US);
+            client.rtc.handle_input(Input::Timeout(next)).unwrap();
+        }
+        let mut taps = Vec::new();
+        loop {
+            match client.rtc.poll_output().unwrap() {
+                Output::Timeout(_) => break,
+                Output::Transmit(t) => {
+                    let data = t.contents.to_vec();
+                    client
+                        .up
+                        .send(self.now_us, data.len() + 28, (client.public, data));
+                }
+                Output::Event(RtcEvent::Connected) => client.connected = true,
+                Output::Event(RtcEvent::KeyframeRequest(request)) => {
+                    for track in &mut self.tracks {
+                        if track.mid == request.mid && track.rid == request.rid {
+                            track.encoder.keyframe_wanted = true;
+                        }
+                    }
+                }
+                Output::Event(RtcEvent::RawPacket(raw)) => match *raw {
+                    RawPacket::RtpTx(header, bytes) => {
+                        taps.push(Tapped::new(true, &header, &bytes));
+                    }
+                    RawPacket::RtpRx(header, payload) => {
+                        taps.push(Tapped::received(&header, &payload));
+                    }
+                    _ => {}
+                },
+                Output::Event(_) => {}
+            }
+        }
+        for packet in taps {
+            if packet.sent {
+                if who == SPEAKER && self.bad == SPEAKER && self.measuring() {
+                    self.ledger.sent(&self.types, &packet);
+                }
+            } else if who == LISTENER {
+                self.listen(&packet);
+            }
+        }
+    }
+
+    fn measuring(&self) -> bool {
+        (MEASURE_FROM_US..MEASURE_FROM_US + self.profile.duration_us).contains(&self.now_us)
+    }
+
+    /// The listener got one packet.
+    fn listen(&mut self, packet: &Tapped) {
+        if self.bad == LISTENER {
+            self.ledger.arrived(&self.types, packet);
+        }
+        let now = self.now_us;
+        for (unit, _, kind) in self.types.units(packet) {
+            if let Unit::Voice(n) = unit {
+                self.heard.entry(n).or_insert(now);
+                if let Some(restored) = self.restored_us
+                    && u64::from(n) * 20_000 >= restored
+                {
+                    self.back_us.get_or_insert(now - restored);
+                    self.restored_us = None;
+                }
+            }
+            // Voice copies share their packet's number.
+            if kind == score::Kind::Media
+                && *self
+                    .numbers
+                    .entry((packet.ssrc, packet.seq))
+                    .or_insert(unit)
+                    != unit
+            {
+                self.conflicts += 1;
+            }
+        }
+        let video = self.types.video.contains(&packet.pt);
+        let data = match video {
+            true => &packet.payload[..],
+            false if self.types.resend.contains(&packet.pt) => {
+                packet.payload.get(2..).unwrap_or_default()
+            }
+            false => return,
+        };
+        let Some(about) = media::about(data) else {
+            return;
+        };
+        let decoded = self.viewer.receive(about, now);
+        // A resend travels on its own stream; keyframes are asked for on the main one.
+        if video {
+            let stream = self.incoming.entry(packet.ssrc).or_insert(Incoming {
+                first_us: now,
+                ..Incoming::default()
+            });
+            stream.source = about.part.source;
+            stream.last_us = now;
+        }
+        if decoded {
+            let source = about.part.source;
+            for stream in self.incoming.values_mut().filter(|s| s.source == source) {
+                stream.decoded_us = Some(now);
+            }
+        }
+    }
+
+    fn server(&mut self) {
+        let now = self.at();
+        let mut out = Out::default();
+        for (who, client) in self.clients.iter_mut().enumerate() {
+            for (_, (source, data)) in client.up.deliver(self.now_us) {
+                // A packet the room cannot take is dropped, as the server does.
+                let _ = self.room.receive(
+                    NAMES[who],
+                    Protocol::Udp,
+                    source,
+                    SERVER.parse().unwrap(),
+                    &data,
+                    now,
+                    &mut out,
+                );
+            }
+        }
+        if self.now_us.is_multiple_of(TICK_US) {
+            self.room.tick(now, &mut out);
+        }
+        let measuring = self.measuring();
+        for (who, name) in NAMES.iter().enumerate() {
+            let taps = self.room.tap(name);
+            for packet in taps {
+                if who != self.bad {
+                    continue;
+                }
+                match (who, packet.sent) {
+                    (LISTENER, true) if measuring => self.ledger.sent(&self.types, &packet),
+                    (SPEAKER, false) => self.ledger.arrived(&self.types, &packet),
+                    _ => {}
+                }
+            }
+        }
+        for datagram in out.datagrams {
+            for client in &mut self.clients {
+                if client.public == datagram.destination {
+                    let bytes = datagram.payload.len() + 28;
+                    client
+                        .down
+                        .send(self.now_us, bytes, (datagram.destination, datagram.payload));
+                    break;
+                }
+            }
+        }
+        for event in out.events {
+            if let Event::SubscriptionOffer { peer, sdp, .. } = event {
+                self.answer(&peer, &sdp);
+            }
+        }
+    }
+
+    /// Signalling is not what is under test: offers are answered at once.
+    fn answer(&mut self, peer: &str, sdp: &str) {
+        let who = NAMES.iter().position(|n| *n == peer).unwrap();
+        let offer = SdpOffer::from_sdp_string(sdp).unwrap();
+        let answer = self.clients[who].rtc.sdp_api().accept_offer(offer).unwrap();
+        let now = self.at();
+        self.room
+            .accept_answer(peer, &add_red(&answer.to_sdp_string()), now)
+            .unwrap();
+    }
+
+    /// Every 100 ms: each client looks at its path, and the estimate is sampled.
+    fn watch(&mut self, end: u64) {
+        let now = self.now_us;
+        for client in &mut self.clients {
+            if !client.connected {
+                continue;
+            }
+            let quiet = now - client.heard_us;
+            if quiet < 100_000 && client.gave_up.take() == Some(client.public) {
+                client.patient_until_us = now + PATIENT_FOR_US;
+            }
+            let enough = if now < client.patient_until_us {
+                PATIENT_SILENT_US
+            } else {
+                SILENT_US
+            };
+            if quiet >= enough && now - client.restarted_us >= RETRY_US.max(enough) {
+                client.restarted_us = now;
+                client.gave_up = Some(client.public);
+                client.restart();
+            }
+        }
+        if now >= MEASURE_FROM_US && now < end {
+            let estimate = self.room.estimate(NAMES[LISTENER]) as f64;
+            self.estimate = (self.estimate.0 + estimate, self.estimate.1 + 1);
+            if let Some(rate) = self.clients[LISTENER].down.link.config.rate_bps {
+                self.ratio = (self.ratio.0 + estimate / rate as f64, self.ratio.1 + 1);
+            }
+        }
+        let stuck: Vec<u32> = self
+            .incoming
+            .iter()
+            .filter(|(_, s)| {
+                now - s.last_us < 500_000
+                    && now - s.decoded_us.unwrap_or(s.first_us) > STUCK_US
+                    && now - s.asked_us > 1_000_000
+            })
+            .map(|(ssrc, _)| *ssrc)
+            .collect();
+        for ssrc in stuck {
+            let mut api = self.clients[LISTENER].rtc.direct_api();
+            if let Some(stream) = api.stream_rx(&Ssrc::from(ssrc)) {
+                stream.request_keyframe(KeyframeRequestKind::Pli);
+                self.incoming.entry(ssrc).or_default().asked_us = now;
+            }
+        }
+    }
+
+    fn score(self, end: u64) -> Score {
+        let spoken: Vec<(u32, u64)> = self
+            .spoken
+            .iter()
+            .copied()
+            .filter(|(_, at)| (MEASURE_FROM_US..end).contains(at))
+            .collect();
+        let (heard_pct, silence_ms, p95_ms) = score::voice(&spoken, &self.heard);
+        let (resent_pct, redundant_pct, needless_pct) = self.ledger.overhead();
+        // With the speaker on the bad network only voice is published.
+        let listener = self.bad == LISTENER;
+        let video =
+            |source| listener.then(|| Video::new(&self.viewer.shown, source, MEASURE_FROM_US, end));
+        Score {
+            heard_pct,
+            silence_ms,
+            p95_ms,
+            camera: video(CAMERA),
+            screen: video(SCREEN),
+            estimate_kbps: listener
+                .then(|| self.estimate.0 / f64::from(self.estimate.1.max(1)) / 1_000.0),
+            estimate_ratio: (listener && self.ratio.1 > 0)
+                .then(|| self.ratio.0 / f64::from(self.ratio.1)),
+            resent_pct,
+            redundant_pct,
+            needless_pct,
+            back_ms: self.back_us.map(|us| us / 1_000),
+            conflicts: self.conflicts,
+        }
+    }
+}

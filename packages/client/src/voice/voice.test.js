@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Decoder, Encoder, parse } from './fec.js';
 import { JitterBuffer } from './jitter.js';
 import { Controller, chooseLevel, kbps } from './adapt.js';
+import { Redundancy, copiesFor, isRed, ours, repack, unwrap, wrap } from './red.js';
 
 function random(seed) {
   let s = seed;
@@ -112,6 +113,22 @@ test('jitter raises the delay instead of losing frames', () => {
   assert.ok(buffer.target > 70 && buffer.target < 140, String(buffer.target));
 });
 
+test('a late burst at the start is forgotten within seconds', () => {
+  const { buffer } = play({ delayOf: (i) => (i < 50 ? 800 - i * 15 : 30), count: 600 });
+  assert.ok(buffer.target < 60, String(buffer.target));
+});
+
+test('a queue that stays is still reported', () => {
+  const buffer = new JitterBuffer();
+  for (let i = 0; i < 1000; i++) {
+    buffer.push(i, {}, i * 20 + (i < 100 ? 30 : 430));
+    buffer.pull(i * 20 + 500);
+    if (i % 50 === 49 && i < 999) buffer.report();
+  }
+  buffer.gap.first = 900;
+  assert.ok(buffer.report().queueMs > 300);
+});
+
 test('order is kept and a lost frame is covered once', () => {
   const { actions, played } = play({ delayOf: (i) => (i % 50 === 25 ? null : 30) });
   assert.ok(actions.lost >= 8 && actions.lost <= 10);
@@ -124,10 +141,134 @@ test('a sender clock 0.1% fast does not build up delay', () => {
   assert.ok(buffer.target < 80);
 });
 
+test('a clean link keeps the protection light', () => {
+  const controller = new Controller();
+  controller.update(0);
+  controller.report('b', { loss: 0, burst: 0, queueMs: 0 }, 1000);
+  assert.equal(controller.level.repairs, 1);
+});
+
 test('protection follows loss and stays inside the budget', () => {
   assert.ok(chooseLevel({ loss: 0.4, burst: 3, budget: 250 }).repairs > chooseLevel({ loss: 0.05, burst: 1, budget: 250 }).repairs);
   assert.ok(kbps(chooseLevel({ loss: 0.4, burst: 10, budget: 80 })) <= 80);
   const controller = new Controller();
   for (let t = 0; t < 20000; t += 1000) controller.report('b', { loss: 0.2, burst: 2, queueMs: 400 }, t);
   assert.ok(kbps(controller.level) <= 60, String(kbps(controller.level)));
+});
+
+test('a burst is waited out while its repairs are still arriving, then caught up', () => {
+  const encoder = new Encoder();
+  const decoder = new Decoder();
+  const buffer = new JitterBuffer();
+  const heard = new Set();
+  let delay = 0;
+  // 300 ms gone every 4 s, then 9 s of calm: a burst's first frames are repaired 420 ms late.
+  const lost = (i) => i < 750 && i % 200 >= 100 && i % 200 < 115;
+  for (let i = 0, pullAt = 0; i < 1200; i++) {
+    const frame = new Uint8Array(60);
+    frame[0] = 0x48;
+    new DataView(frame.buffer).setUint32(1, i);
+    const packet = encoder.pack(frame, 3, 32);
+    if (!lost(i)) for (const f of decoder.push(packet)) buffer.push(f.seq, f.frame, i * 20 + 40, { rebuilt: f.rebuilt });
+    for (; pullAt <= i * 20 + 40; ) {
+      const next = buffer.pull(pullAt, (seq) => decoder.awaits(seq));
+      if (next.action === 'play') {
+        const number = new DataView(next.data.buffer, next.data.byteOffset).getUint32(1);
+        heard.add(number);
+        delay = pullAt - number * 20;
+        assert.ok(delay <= 760, `frame ${number} after ${delay} ms`);
+      }
+      pullAt += next.stretch < 0 ? 15 : 20;
+    }
+  }
+  // Every frame but the last few, which are still in the buffer when the loop ends.
+  assert.deepEqual([...Array(1170).keys()].filter((n) => !heard.has(n)), []);
+  assert.ok(delay < 150, `still ${delay} ms behind long after the last burst`);
+});
+
+// What a browser hands the transform with `red` negotiated: one copy of the frame before.
+function redPayload(previous, frame) {
+  // One block header (type 111, timestamp offset 960, length), then the primary's type.
+  return Uint8Array.from([0xef, 0x0f, 0, previous.length, 0x6f, ...previous, ...frame]);
+}
+
+test('our repairs travel inside redundant audio, and a lost frame is rebuilt through it', () => {
+  const source = frames(3, random(9));
+  const encoder = new Encoder();
+  const sent = source.map((frame, i) => repack(redPayload(source[i - 1] ?? frame, frame), true, (f) => encoder.pack(f, 1, 8)));
+  for (const data of sent) assert.equal(data[0], 0x6f); // the primary's type, no copies
+  const decoder = new Decoder();
+  const got = [sent[0], sent[2]].flatMap((data) => decoder.push(ours(data)));
+  assert.deepEqual(got.map((f) => f.frame), [source[0], source[2], source[1]]);
+  // A plain sender's audio is left alone, redundant or not, and so is a frame we cannot protect.
+  assert.equal(ours(redPayload(source[0], source[1])), null);
+  assert.equal(ours(source[0]), null);
+  const unprotected = redPayload(source[0], source[1]);
+  assert.equal(repack(unprotected, true, (f) => f), unprotected);
+});
+
+test('redundant audio is told by the frame metadata, not by its bytes', () => {
+  assert.ok(isRed({ mimeType: 'audio/red', payloadType: 63 }, []));
+  assert.ok(!isRed({ mimeType: 'audio/opus', payloadType: 111 }, [111]));
+  assert.ok(isRed({ payloadType: 63 }, [63]));
+  assert.ok(!isRed({ payloadType: 111 }, [63]));
+});
+
+test('a packet with its repairs stays under 1000 bytes', () => {
+  const encoder = new Encoder();
+  const big = Array.from({ length: 12 }, () => new Uint8Array(300).fill(1, 1));
+  let packet;
+  for (const frame of big) packet = encoder.pack(Object.assign(frame, { 0: 0x48 }), 5, 8);
+  assert.ok(packet.length <= 999, `${packet.length}`);
+  assert.equal(parse(packet).repairs.length, 2);
+});
+
+test('uplink redundancy writes what the server reads, and nothing on a healthy link', () => {
+  const redundancy = new Redundancy();
+  const metadata = { mimeType: 'audio/red' };
+  const send = (n) => {
+    const browser = wrap(111, Uint8Array.of(0x48, n));
+    return [browser, redundancy.frame(browser, metadata, 960 * n)];
+  };
+  for (const n of [1, 2]) {
+    const [browser, out] = send(n);
+    assert.equal(out, browser);
+  }
+  redundancy.report({ loss: 0.05, rtt: 0.08, redTypes: [] });
+  // The same bytes as omnirtc-core's red::build (red.rs, the_client_writes_the_same_bytes).
+  assert.deepEqual([...send(3)[1]], [0xef, 30, 0, 2, 0xef, 15, 0, 2, 0x6f, 0x48, 1, 0x48, 2, 0x48, 3]);
+  // The round trip has grown by a queue.
+  redundancy.report({ loss: 0.3, rtt: 0.5, redTypes: [] });
+  const [browser, out] = send(4);
+  assert.equal(out, browser);
+  // Plain Opus is never touched.
+  const plain = Uint8Array.of(0x48, 9);
+  assert.equal(redundancy.frame(plain, { mimeType: 'audio/opus' }, 0), plain);
+  assert.deepEqual(copiesFor(0.02, false), []);
+  assert.equal(copiesFor(0.3, false).length, 4);
+});
+
+test('deep copies stay under 1000 bytes and reach back 240 ms', () => {
+  const redundancy = new Redundancy();
+  redundancy.report({ loss: 0.3, rtt: 0.08, redTypes: [63] });
+  let out;
+  for (let n = 1; n <= 20; n++) out = redundancy.frame(wrap(111, new Uint8Array(300).fill(n)), { payloadType: 63 }, 960 * n);
+  assert.ok(out.length <= 1000 && out.length > 900, `${out.length}`);
+  assert.equal(unwrap(out).frame[0], 20);
+});
+
+test('copies are added one report at a time, out to the distant one a burst needs', () => {
+  const redundancy = new Redundancy();
+  const seen = [1, 2, 3, 4].map(() => {
+    redundancy.report({ loss: 0.08, rtt: 0.08, redTypes: [] });
+    return redundancy.distances;
+  });
+  assert.deepEqual(seen, [[1, 2], [1, 2, 3], [1, 2, 3, 12], [1, 2, 3, 12]]);
+});
+
+test('a longer round trip on a new network does not turn the extra copies off for good', () => {
+  const redundancy = new Redundancy();
+  redundancy.report({ loss: 0.3, rtt: 0.08, redTypes: [] });
+  for (let i = 0; i < 100; i++) redundancy.report({ loss: 0.3, rtt: 0.35, redTypes: [] });
+  assert.equal(redundancy.distances.length, 4);
 });

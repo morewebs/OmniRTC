@@ -17,7 +17,10 @@ pub struct VideoInfo {
 
 pub fn parse_vp8(payload: &[u8]) -> Option<VideoInfo> {
     let first = *payload.first()?;
-    let mut info = VideoInfo { frame_start: first & 0x10 != 0 && first & 0x07 == 0, ..Default::default() };
+    let mut info = VideoInfo {
+        frame_start: first & 0x10 != 0 && first & 0x07 == 0,
+        ..Default::default()
+    };
     let mut at = 1;
     if first & 0x80 != 0 {
         let flags = *payload.get(at)?;
@@ -58,11 +61,18 @@ pub fn parse_h264(payload: &[u8]) -> Option<VideoInfo> {
         24 => (true, payload.get(3).is_some_and(|nal| starts_picture(*nal))),
         28 => {
             let header = *payload.get(1)?;
-            (header & 0x80 != 0, header & 0x80 != 0 && starts_picture(header))
+            (
+                header & 0x80 != 0,
+                header & 0x80 != 0 && starts_picture(header),
+            )
         }
         _ => (true, starts_picture(kind)),
     };
-    Some(VideoInfo { frame_start, keyframe, ..Default::default() })
+    Some(VideoInfo {
+        frame_start,
+        keyframe,
+        ..Default::default()
+    })
 }
 
 /// Write new VP8 counters in place, keeping their width.
@@ -104,10 +114,17 @@ mod tests {
         let mut packet = vp8_packet(true, true, 2, 300, 7);
         let info = parse_vp8(&packet).unwrap();
         assert!(info.frame_start && info.keyframe && info.layer_sync);
-        assert_eq!((info.tid, info.picture_id.unwrap().1, info.tl0.unwrap().1), (2, 300, 7));
+        assert_eq!(
+            (info.tid, info.picture_id.unwrap().1, info.tl0.unwrap().1),
+            (2, 300, 7)
+        );
         rewrite_vp8(&mut packet, &info, Some(301), Some(8));
         let info = parse_vp8(&packet).unwrap();
         assert_eq!((info.picture_id.unwrap().1, info.tl0.unwrap().1), (301, 8));
-        assert!(!parse_vp8(&vp8_packet(true, false, 0, 1, 1)).unwrap().keyframe);
+        assert!(
+            !parse_vp8(&vp8_packet(true, false, 0, 1, 1))
+                .unwrap()
+                .keyframe
+        );
     }
 }

@@ -10,8 +10,13 @@ export function voiceSupported() {
 /**
  * openRelay() returns a new WebSocket that is authenticated (or authenticates itself) to a relay
  * speaking the protocol in relay.md.
+ *
+ * onPaths({media, relay}) is told, once media has first been up, when either of the two ways for
+ * voice starts or stops working. `media: false` with `relay: true` means the network carries but
+ * the media path brings nobody, so a restart is worth it (with a single other speaker it may be
+ * their end that is broken); with both false the network itself is stalled.
  */
-export function createVoice({ openRelay }) {
+export function createVoice({ openRelay, onPaths }) {
   const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
   const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   const playoutChannel = new MessageChannel();
@@ -26,8 +31,12 @@ export function createVoice({ openRelay }) {
   let heard = 0;
   let relayOpenedAt = 0;
   let mediaUp = false;
+  let everUp = false;
   let mediaHeardAt = 0;
   let suspect = false;
+  let missing = false; // someone's voice stopped coming over media: ask the relay for it
+  let failing = false; // and the relay proved it was the path
+  let paths = '';
   let asked = false;
   let others = false;
   let waiting = [];
@@ -53,12 +62,21 @@ export function createVoice({ openRelay }) {
 
   // The relay is wanted while the media path cannot be trusted.
   function update() {
-    const want = !mediaUp || suspect;
+    const want = !mediaUp || suspect || missing;
     if (want !== asked && relay?.readyState === WebSocket.OPEN) {
       asked = want;
       relay.send(JSON.stringify({ type: 'want', relay: want }));
     }
-    worker.postMessage({ type: 'relaying', on: want || others });
+    // My own voice goes too when my path looks dead. One speaker gone quiet is no such sign, and
+    // they may only be muted: the others ask for mine if it stops reaching them.
+    worker.postMessage({ type: 'relaying', on: !mediaUp || suspect || failing || others });
+    const now = { media: mediaUp && !failing, relay: relay?.readyState === WebSocket.OPEN && performance.now() - heard < STALL_MS };
+    const told = `${now.media} ${now.relay}`;
+    // Before the media connection first comes up there is no path to call broken.
+    if (everUp && told !== paths) {
+      paths = told;
+      onPaths?.(now);
+    }
   }
 
   function connectRelay() {
@@ -75,6 +93,7 @@ export function createVoice({ openRelay }) {
         waiting = waiting.filter((other) => other !== socket);
       }
       heard = performance.now();
+      worker.postMessage({ type: 'relayAlive' });
       if (typeof data !== 'string') {
         const bytes = new Uint8Array(data);
         const from = new TextDecoder().decode(bytes.subarray(1, 1 + bytes[0]));
@@ -108,13 +127,18 @@ export function createVoice({ openRelay }) {
     }
     if (suspect && now - mediaHeardAt < 300 && now - heard < STALL_MS) suspect = false;
     update();
+    tellRed();
   }, PING_MS);
 
   worker.onmessage = ({ data }) => {
     if (data.type === 'bitrate') {
       setBitrate(data.bitrate);
     } else if (data.type === 'relay') {
-      if (relay?.readyState === WebSocket.OPEN && relay.bufferedAmount < 4000) relay.send(data.packet);
+      // A repeat of the last moments may go over the limit that keeps the live voice from queuing.
+      if (relay?.readyState === WebSocket.OPEN && (data.replay || relay.bufferedAmount < 4000)) relay.send(data.packet);
+    } else if (data.type === 'paths') {
+      ({ missing, failing } = data);
+      update();
     } else if (data.type === 'report') {
       if (relay?.readyState === WebSocket.OPEN) relay.send(JSON.stringify(data));
     } else if (data.type === 'media') {
@@ -133,6 +157,15 @@ export function createVoice({ openRelay }) {
     if (!parameters?.encodings?.length) return;
     parameters.encodings[0].maxBitrate = bitrate;
     await carrier.setParameters(parameters).catch(() => {});
+  }
+
+  // Known only once negotiated, and needed where an encoded frame does not name its codec.
+  let redTypes = '';
+  function tellRed() {
+    const types = carrier?.getParameters().codecs?.filter((c) => /\/red$/i.test(c.mimeType)).map((c) => c.payloadType) ?? [];
+    if (String(types) === redTypes) return;
+    redTypes = String(types);
+    worker.postMessage({ type: 'red', types });
   }
 
   connectRelay();
@@ -165,6 +198,7 @@ export function createVoice({ openRelay }) {
     /** Whether the peer connection is currently connected. */
     setMediaUp(up) {
       mediaUp = up;
+      everUp ||= up;
       update();
     },
     setOutputDevice(id) {

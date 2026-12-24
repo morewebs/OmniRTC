@@ -1,19 +1,25 @@
 // Everything between the microphone, the two paths and the speakers, off the page's main thread.
-import { Controller } from './adapt.js';
-import { Decoder, Encoder, parse } from './fec.js';
+import { Controller, FIRST_LOSS } from './adapt.js';
+import { MediaWatch, Recent } from './failover.js';
+import { Decoder, Encoder } from './fec.js';
 import { JitterBuffer } from './jitter.js';
 import { opusFrameMs } from './opus.js';
 import { Player } from './pcm.js';
+import { isRed, ours, repack } from './red.js';
 
 const controller = new Controller();
 const packer = new Encoder(Math.floor(Math.random() * 65536));
 const speakers = new Map();
+const watch = new MediaWatch();
+const recent = new Recent();
 const mids = new Map();
 const counts = { sent: 0, spare: 0, unprotected: 0, media: 0, relay: 0, plain: 0 };
-const trace = { sent: {}, got: {}, played: {} };
 let level = controller.level;
 let encoder = null; // only for when the media path produces nothing
 let relaying = false;
+let redTypes = []; // payload types that mean redundant audio, for browsers whose frames name no codec
+let missing = false; // voice the media path should be bringing
+let failing = false;
 let playout = null;
 let timestamp = 0;
 let carriedAt = 0;
@@ -44,13 +50,14 @@ function protect(frame) {
   if (packedAt && now - packedAt > 200) packer.seq = (packer.seq + Math.round((now - packedAt) / 20)) & 0xffff;
   packedAt = now;
   counts.sent++;
+  controller.frameBytes = (controller.frameBytes ?? frame.length) * 0.98 + frame.length * 0.02;
   // Only single-frame packets can carry the extra data; anything else goes out as it is.
   if ((frame[0] & 3) !== 0) {
     counts.unprotected++;
     return frame;
   }
-  trace.sent[packer.seq] = performance.timeOrigin + now;
   const packet = packer.pack(frame, level.repairs, level.window);
+  recent.add(packet, now);
   if (relaying) postMessage({ type: 'relay', packet });
   return packet;
 }
@@ -86,6 +93,7 @@ function speaker(id) {
       audio.copyTo(pcm, { planeIndex: 0, format: 'f32-planar' });
       audio.close();
       const op = s.ops.shift();
+      if (op?.jump) s.player.jump();
       give(id, s.player.play(pcm, op?.stretch));
       drain(id, s);
     },
@@ -106,13 +114,13 @@ function drain(id, s) {
 function pull(id) {
   const s = speakers.get(id);
   if (!s) return playout.postMessage({ id, gone: true });
-  const next = s.buffer.pull(performance.now());
+  const next = s.buffer.pull(performance.now(), (seq) => s.fec.awaits(seq));
   if (next.action === 'idle') return give(id, null);
   if (next.action === 'play') {
-    trace.played[next.data.seqNo] = performance.timeOrigin + performance.now();
-    s.ops.push({ decode: true, stretch: next.stretch });
+    s.ops.push({ decode: true, stretch: next.stretch, jump: next.jump });
     s.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: (s.stamp += 20000), data: next.data }));
   } else {
+    if (next.first) postMessage({ type: 'report', to: id, ...FIRST_LOSS });
     s.ops.push({ length: Math.round(s.buffer.frameMs * 48) });
     drain(id, s);
   }
@@ -123,10 +131,11 @@ function receive(id, packet, path) {
   const s = speaker(id);
   counts[path]++;
   const now = performance.now();
-  for (const f of s.fec.push(packet)) {
-    trace.got[f.seq & 0xffff] = performance.timeOrigin + now;
-    f.frame.seqNo = f.seq & 0xffff;
-    s.buffer.push(f.seq, f.frame, now, { rebuilt: f.rebuilt, frameMs: opusFrameMs(f.frame[0]) });
+  const frames = s.fec.push(packet);
+  watch.heard(id, path, now, frames.length);
+  const repair = path === 'relay' && watch.live(id, now);
+  for (const f of frames) {
+    s.buffer.push(f.seq, f.frame, now, { rebuilt: f.rebuilt || repair, frameMs: opusFrameMs(f.frame[0]) });
   }
 }
 
@@ -140,23 +149,38 @@ setInterval(() => {
   adopt(controller.update(now));
 }, 1000);
 
+// Far more often than the once a second above: every moment here is silence on a dead path.
+setInterval(() => {
+  const now = performance.now();
+  const wanted = watch.wanted(now);
+  const broken = watch.failing(now);
+  if (wanted === missing && broken === failing) return;
+  missing = wanted;
+  failing = broken;
+  postMessage({ type: 'paths', missing, failing });
+}, 40);
+
 const handlers = {
   ports: ({ capturePort, playoutPort }) => {
     capturePort.onmessage = ({ data }) => capture(data);
     playout = playoutPort;
-    playout.onmessage = ({ data }) => { const s = speakers.get(data.id); if (s) s.maxQueued = Math.max(s.maxQueued || 0, data.queued); pull(data.id); };
+    playout.onmessage = ({ data }) => pull(data.id);
     for (const id of speakers.keys()) playout.postMessage({ id });
   },
-  relaying: ({ on }) => { relaying = on; },
+  relaying: ({ on }) => {
+    if (on && !relaying) for (const packet of recent.since(performance.now())) postMessage({ type: 'relay', packet, replay: true });
+    relaying = on;
+  },
+  red: ({ types }) => { redTypes = types; },
+  relayAlive: () => watch.relayAlive(performance.now()),
   relayed: ({ from, packet }) => receive(from, packet, 'relay'),
   report: ({ from, report }) => adopt(controller.report(from, report, performance.now())),
   speaker: ({ mid, id }) => { mids.set(mid, id); },
   stats: () => postMessage({
     type: 'stats',
-    trace,
     counts,
     level,
-    speakers: Object.fromEntries([...speakers].map(([id, s]) => [id, { ...s.buffer.stats, delayTarget: Math.round(s.buffer.target), delay: Math.round(s.buffer.delay), maxQueued: s.maxQueued, ops: s.ops.length, ctxDelay: s.buffer.frames.size }])),
+    speakers: Object.fromEntries([...speakers].map(([id, s]) => [id, { ...s.buffer.stats, delayTarget: Math.round(s.buffer.target) }])),
   }),
 };
 onmessage = ({ data }) => handlers[data.type](data);
@@ -169,14 +193,16 @@ onrtctransform = ({ transformer }) => {
     transform(frame, controllerOut) {
       if (direction === 'send') {
         carriedAt = performance.now();
-        frame.data = protect(new Uint8Array(frame.data)).slice().buffer;
+        const data = new Uint8Array(frame.data);
+        const out = repack(data, isRed(frame.getMetadata(), redTypes), protect);
+        if (out !== data) frame.data = out.slice().buffer;
         controllerOut.enqueue(frame);
         return;
       }
-      const data = new Uint8Array(frame.data);
+      const packet = ours(new Uint8Array(frame.data));
       const id = mids.get(mid);
-      if (parse(data)) {
-        if (id) receive(id, data, 'media');
+      if (packet) {
+        if (id) receive(id, packet, 'media');
         postMessageSoon();
       } else {
         counts.plain++;

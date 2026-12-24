@@ -7,6 +7,7 @@
 //! - [`numbering`]: outgoing sequence numbers across loss, late packets and layer changes.
 //! - [`video`]: keyframes and temporal layers in VP8 and H.264 payloads.
 //! - [`red`]: redundant audio (RFC 2198) and how much of it a listener needs.
+//! - [`repair`]: how much may be spent on making loss not matter, and on what.
 //! - [`path`]: following a peer to a new network without signalling.
 
 pub mod allocator;
@@ -15,4 +16,5 @@ pub mod numbering;
 pub mod pacer;
 pub mod path;
 pub mod red;
+pub mod repair;
 pub mod video;

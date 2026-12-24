@@ -28,7 +28,11 @@ impl Numbering {
 
     /// The outgoing number, or `None` for a packet older than the last restart.
     pub fn map(&mut self, input: u64) -> Option<u64> {
-        let (_, offset) = *self.segments.iter().rev().find(|(from, _)| *from <= input)?;
+        let (_, offset) = *self
+            .segments
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= input)?;
         let out = (input as i64 + offset) as u64;
         self.highest_in = self.highest_in.max(input);
         self.highest_out = Some(self.highest_out.map_or(out, |high| high.max(out)));

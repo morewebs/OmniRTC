@@ -1,0 +1,1 @@
+for i in 1 2 3 4 5 6 7 8 9 10; do cargo test -q -p omnirtc-sfu --lib parity_spares -- --nocapture --test-threads=1 2>&1 | grep WAIT; cargo test -q -p omnirtc-sfu --lib parity_spares -- --nocapture 2>&1 | grep WAIT | sed s/WAIT/PAR/; done

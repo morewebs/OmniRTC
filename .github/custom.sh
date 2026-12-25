@@ -1,0 +1,5 @@
+T="proving::at_20_percent_loss_parity_spares_most_frames_the_wait_for_a_resend proving::at_10_percent_loss_parity_spares_most_frames_the_wait_for_a_resend proving::with_nothing_resent_parity_is_what_moves_the_picture proving::a_long_pause_in_talk_does_not_put_a_picture_in_the_way proving::a_picture_returns_when_it_was_paused_and_then_nothing_at_all_was_sent proving::a_bad_upload_is_asked_for_sparingly_and_the_picture_still_moves proving::a_voice_on_a_narrow_link_that_fades_is_all_but_whole"
+case $SHARD in
+1) cargo fmt --all --check; echo "fmt $?"; cargo clippy --workspace --all-targets -- -D warnings 2>&1 | grep -E "^error|^warning: unused|-->" -A6 | tail -40; echo clippy done; cargo test --release --workspace --no-fail-fast 2>&1 | grep -E "^error|FAILED|panicked|test result" -A1 | cut -c1-400 | tail -60;;
+*) cargo test --release -p omnirtc-sfu --lib --no-run >/dev/null 2>&1; for i in $(seq 25); do cargo test --release -p omnirtc-sfu --lib -- --exact $T 2>&1 | grep -E "^test proving" ; done | sort | uniq -c;;
+esac

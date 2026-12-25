@@ -1,0 +1,1 @@
+VARS=(cap100 cap250); i=$((SHARD-1)); v=${VARS[i%2]}; r=$((i/2+1)); F=packages/client/src/connection/media.js; [ $v = cap250 ] && sed -i "s/maxBitrate: 100_000, maxFramerate: 3,/maxBitrate: 250_000, maxFramerate: 3,/" $F; echo VARIANT $v; SHARD=1 SHARDS=1 bash bench/arena/run.sh $r --directions down --contestants omnirtc --conditions clean,1mbit,300kbit,300kbit-loss10,loss30

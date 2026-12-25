@@ -3,7 +3,26 @@
 A WebSocket that carries the same voice packets when the media path cannot. The server
 authenticates the connection however it likes and forwards only what the sender may publish.
 
+Serve it on a host or port other than the signalling socket. A browser opens one WebSocket at a
+time to one address and port, so a relay that shares them makes one of the two sockets wait for
+the other: with a 200 ms round trip the picture then arrives about half a second later at the
+median, and on lossy links the slowest joins take a second or more longer.
+
 Binary, client to server: one voice packet. Server to client: `u8 length, speaker id (UTF-8), packet`.
+
+The relay socket is open and pinged all the time, so it is ready. A client asks for it when it
+is not connected, when the relay itself stalled, or when somebody's voice stopped arriving over
+media for an eighth of a second. A sender that starts to relay first repeats its last 0.3 s, which
+the media path may have lost; receivers drop what they already have.
+
+A muted speaker and a dead path sound the same. A client stops asking for a quiet speaker only
+while media still brings someone else; otherwise it keeps asking, which costs no voice while they
+send none, and about a round trip of doubled voice when they resume.
+
+With `red` negotiated the client puts its packet inside the redundant audio and drops the browser's
+copies. The media server must add no
+copies to such a packet for a listener that runs the channel, so update it first. For one seen by its
+own voice to run without the channel it adds copies of the bare Opus frames.
 
 Text, JSON:
 

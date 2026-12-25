@@ -1,0 +1,11 @@
+[package]
+name = "omnirtc-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic network simulator for testing OmniRTC"
+
+[lints]
+workspace = true
+
+[dependencies]

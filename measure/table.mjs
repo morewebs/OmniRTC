@@ -1,0 +1,10 @@
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+const rows = readdirSync(process.argv[2]).map((d) => `${process.argv[2]}/${d}/measure.jsonl`).filter(existsSync).flatMap((f) => readFileSync(f, 'utf8').trim().split('\n').map(JSON.parse));
+const by = {};
+for (const r of rows) (by[`${r.kind} ${r.width} ${r.name}`] ||= []).push(r);
+const show = (a, d = 0) => { a = a.filter((v) => v != null).sort((x, y) => x - y); if (!a.length) return '-'; const f = (v) => v.toFixed(d); return `${f(a[Math.floor(a.length / 2)])} (${f(a[0])}-${f(a.at(-1))})`; };
+console.log('| page size config | n | kbit/s | keyframe B | change B | still B | PSNR key | PSNR change | PSNR settled | encode ms | decode ms | longest gap ms |');
+console.log('|---|---|---|---|---|---|---|---|---|---|---|---|');
+for (const [k, l] of Object.entries(by).sort()) console.log(`| ${k} | ${l.length} | ${[show(l.map((r) => r.out[0].kbps)), show(l.map((r) => r.keyBytes)), show(l.map((r) => r.scrollBytes)), show(l.map((r) => r.stillBytes)), show(l.map((r) => r.keyPsnr), 1), show(l.map((r) => r.scrollPsnr), 1), show(l.map((r) => r.settledPsnr), 1), show(l.map((r) => r.out[0].encodeMs), 1), show(l.map((r) => r.decodeMs), 1), show(l.map((r) => r.maxGapMs))].join(' | ')} |`);
+console.log('dd', [...new Set(rows.map((r) => r.name + ':' + r.dd + ':' + (r.temporal || []).join('')))].join(' '));
+console.log(rows.find((r) => r.name.startsWith('av1'))?.av1fmtp);

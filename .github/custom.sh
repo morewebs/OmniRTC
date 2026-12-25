@@ -1,0 +1,1 @@
+mkdir -p out; cp -r crates out/before; cargo fmt --all; diff -ru out/before crates | sed "s#^--- out/before/#--- a/crates/#; s#^+++ crates/#+++ b/crates/#; /^diff /d" > out/fmt.patch; rm -rf out/before; cat out/fmt.patch | head -80

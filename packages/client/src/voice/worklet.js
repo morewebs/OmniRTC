@@ -66,7 +66,7 @@ class Playout extends AudioWorkletProcessor {
       if (s.rest > 0) s.rest -= out.length;
       else if (!s.asked && s.queued < LOW_WATER) {
         s.asked = true;
-        this.out.postMessage({ id, queued: s.queued });
+        this.out.postMessage({ id });
       }
     }
     return true;

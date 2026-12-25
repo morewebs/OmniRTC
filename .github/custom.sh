@@ -1,0 +1,1 @@
+node bench/arena/setup-nochan.cjs; for c in omnirtc omnirtc-voice-nochan; do bash bench/arena/run.sh 1 --contestants $c --conditions 80kbit --directions down; grep "DBG listener" out/omnirtc-server.log > out/dbg-$c.txt; done

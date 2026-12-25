@@ -22,13 +22,29 @@ pub struct Pacer<T> {
 
 impl<T> Default for Pacer<T> {
     fn default() -> Self {
-        Pacer { queues: [VecDeque::new(), VecDeque::new()], budget: 0.0, refilled: None }
+        Pacer {
+            queues: [VecDeque::new(), VecDeque::new()],
+            budget: 0.0,
+            refilled: None,
+        }
     }
 }
 
 impl<T> Pacer<T> {
     pub fn push(&mut self, class: usize, bytes: usize, item: T, now: Instant) {
-        self.queues[class.min(1)].push_back(Queued { at: now, bytes, item });
+        self.queues[class.min(1)].push_back(Queued {
+            at: now,
+            bytes,
+            item,
+        });
+    }
+
+    /// Ahead of what already waits: parity belongs right behind the packets it covers. It counts
+    /// as waiting as long as what it goes in front of, or it would hide how far behind that is.
+    pub fn push_front(&mut self, class: usize, bytes: usize, item: T, now: Instant) {
+        let queue = &mut self.queues[class.min(1)];
+        let at = queue.front().map_or(now, |next| next.at);
+        queue.push_front(Queued { at, bytes, item });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -37,7 +53,9 @@ impl<T> Pacer<T> {
 
     pub fn drain(&mut self, rate_bps: u64, now: Instant) -> Vec<T> {
         let per_second = rate_bps as f64 / 8.0;
-        let elapsed = self.refilled.map_or(BURST, |then| now.saturating_duration_since(then));
+        let elapsed = self
+            .refilled
+            .map_or(BURST, |then| now.saturating_duration_since(then));
         self.refilled = Some(now);
         let cap = per_second * BURST.as_secs_f64() + 1_500.0;
         self.budget = (self.budget + per_second * elapsed.as_secs_f64()).min(cap);
@@ -54,7 +72,19 @@ impl<T> Pacer<T> {
 
     /// How long the oldest queued packet of a class has waited.
     pub fn waiting(&self, class: usize, now: Instant) -> Duration {
-        self.queues[class].front().map_or(Duration::ZERO, |q| now.saturating_duration_since(q.at))
+        self.queues[class]
+            .front()
+            .map_or(Duration::ZERO, |q| now.saturating_duration_since(q.at))
+    }
+
+    /// Bytes of a class that wait for their turn.
+    pub fn queued(&self, class: usize) -> usize {
+        self.queues[class].iter().map(|q| q.bytes).sum()
+    }
+
+    /// Throw away what of a class is no longer to be sent.
+    pub fn retain(&mut self, class: usize, mut keep: impl FnMut(&T) -> bool) {
+        self.queues[class].retain(|q| keep(&q.item));
     }
 
     /// Throw away a class that fell too far behind, returning what was dropped.
@@ -86,5 +116,15 @@ mod tests {
         assert!(pacer.waiting(1, start + Duration::from_millis(200)) >= Duration::from_millis(200));
         assert_eq!(pacer.clear(1).len(), 51 - sent.len());
         assert!(pacer.is_empty());
+    }
+
+    #[test]
+    fn what_is_put_in_front_does_not_hide_how_far_behind_the_queue_is() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(900);
+        let mut pacer = Pacer::default();
+        pacer.push(1, 1_000, 1, start);
+        pacer.push_front(1, 1_000, 2, later);
+        assert_eq!(pacer.waiting(1, later), Duration::from_millis(900));
     }
 }

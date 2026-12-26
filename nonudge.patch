@@ -1,0 +1,168 @@
+diff --git a/packages/client/src/connection/connection.test.js b/packages/client/src/connection/connection.test.js
+index e293aa9..d6b425e 100644
+--- a/packages/client/src/connection/connection.test.js
++++ b/packages/client/src/connection/connection.test.js
+@@ -332,65 +332,6 @@ test('the screen is sent sharp in two qualities, or as one where the browser kee
+   assert.equal(one.parameters.encodings[0].maxFramerate, 15);
+ });
+ 
+-test('a healthy uplink that is holding video back has its limit raised, so that Chrome probes it', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: {} });
+-  media.close();
+-  const top = () => media.videoTx.sender.getParameters().encodings.at(-1).maxBitrate;
+-  const sending = { camera: true, screen: false };
+-  const pair = (availableOutgoingBitrate, currentRoundTripTime = 0.05) => ({ availableOutgoingBitrate, currentRoundTripTime });
+-  const nudge = (at, stats, sent) => {
+-    const before = top();
+-    media.nudge(stats, sent, at, sending);
+-    return top() > before;
+-  };
+-  assert.ok(!nudge(1000, pair(5_000_000)), 'nothing is held back');
+-  assert.ok(!nudge(2000, pair(300_000, 0.2)), 'something waits on the way');
+-  assert.ok(!nudge(3000, pair(300_000), { fractionLost: 0.1 }), 'it loses packets');
+-  assert.ok(nudge(4000, pair(300_000)));
+-  assert.ok(!nudge(5000, pair(300_000)), 'too soon again');
+-  assert.ok(nudge(7000, pair(300_000)));
+-  // It found nothing: the next one is later.
+-  assert.ok(!nudge(12_000, pair(300_000)));
+-  assert.ok(nudge(13_000, pair(300_000)));
+-});
+-
+-test('video stopped by the gate is held back, whatever the limit of an AV1 screen beside it', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: {}, share: { contentHint: '' } });
+-  media.close();
+-  media.screenAv1 = true;
+-  media.sendParameters();
+-  const top = () => media.shareTx.sender.getParameters().encodings.at(-1).maxBitrate;
+-  const pair = { availableOutgoingBitrate: 150_000, currentRoundTripTime: 0.05 };
+-  const before = top();
+-  assert.equal(before, 100_000);
+-  media.nudge(pair, undefined, 1000, { camera: false, screen: true });
+-  assert.equal(top(), before, 'the AV1 screen alone has all it may send');
+-  media.uplink.to(1, 1500, false);
+-  media.sendParameters();
+-  media.nudge(pair, undefined, 2000, { camera: true, screen: true });
+-  assert.ok(top() > before, 'the camera is stopped, and the screen carries the raised limit');
+-});
+-
+-test('the raised limit and the camera going first are set together, neither undoing the other', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: {} });
+-  media.close();
+-  const encodings = () => media.videoTx.sender.getParameters().encodings;
+-  media.sendParameters();
+-  const limit = encodings().at(-1).maxBitrate;
+-  media.nudge({ availableOutgoingBitrate: 700_000, currentRoundTripTime: 0.05 }, undefined, 1000, { camera: true, screen: false });
+-  const raised = encodings().at(-1).maxBitrate;
+-  assert.ok(raised > limit);
+-  media.weighCamera(700_000);
+-  assert.equal(encodings()[0].priority, 'high');
+-  assert.equal(encodings().at(-1).maxBitrate, raised);
+-  media.weighCamera(300_000);
+-  assert.equal(encodings()[0].priority, 'low');
+-  assert.equal(encodings().at(-1).maxBitrate, raised);
+-});
+-
+ /** Feed the gate a steady estimate every 100 ms for `ms`. */
+ function feed(gate, clock, estimate, ms) {
+   for (const end = clock.now + ms; clock.now < end; clock.now += 100) gate.update(estimate, clock.now);
+diff --git a/packages/client/src/connection/media.js b/packages/client/src/connection/media.js
+index e0d5642..7d28aef 100644
+--- a/packages/client/src/connection/media.js
++++ b/packages/client/src/connection/media.js
+@@ -92,17 +92,6 @@ function cameraLadder(track) {
+   return [{ ...CAMERA[0], scaleResolutionDownBy: Math.max(1, lines / SMALL_LINES) }, CAMERA[1]];
+ }
+ 
+-// After an uplink heals, Chrome's estimate of it grows by a few percent a second. But Chrome
+-// probes at once, up to twice the estimate and further while that passes, whenever the most it
+-// may send goes up. So while video is held back and nothing is wrong with the uplink, that limit
+-// is raised by a hair, soon at first and then more rarely.
+-const NUDGE_BPS = 1000;
+-const NUDGE_STEPS = 20;
+-const NUDGE_WAIT_MS = 3000;
+-const NUDGE_WAIT_MAX_MS = 8000;
+-const NUDGE_RTT_MS = 30; // this much over the best round trip, and something waits on the way
+-const NUDGE_LOSS = 0.02;
+-
+ /** The browser's encodings given our settings by rid; a single one is the large one. */
+ function tune(encodings, wanted, layered) {
+   encodings.forEach((encoding, i) => {
+@@ -191,7 +180,6 @@ export class MediaConnection {
+     this.screenSeen = null; // since when the sharp one has been still, or there has been room
+     this.bothWait = BOTH_WAIT_MS;
+     this.bothSince = 0; // when both were last taken back
+-    this.nudged = { steps: 0, at: 0, wait: NUDGE_WAIT_MS, from: 0, rtt: Infinity };
+     this.reportedAt = Date.now();
+   }
+ 
+@@ -376,7 +364,6 @@ export class MediaConnection {
+       tune(p.encodings, cameraLadder(this.tracks.video), this.layered);
+       p.encodings[0].priority = this.cameraFirst ? 'high' : 'low';
+       p.encodings.forEach((encoding) => { encoding.active = this.uplink.camera; });
+-      this.raise(p.encodings, this.uplink.camera && !!this.tracks.video);
+     });
+     set(this.shareTx.sender, (p) => {
+       // Text has to stay readable: give up frame rate before resolution.
+@@ -388,8 +375,6 @@ export class MediaConnection {
+         Object.assign(p.encodings.at(-1), av1, this.layered && { scalabilityMode });
+       }
+       if (p.encodings.length > 1) p.encodings[0].active = this.uplink.screen && this.lightScreen && !this.screenAv1;
+-      // After the AV1 settings, which carry a limit of their own.
+-      this.raise(p.encodings, this.uplink.screen && !(this.uplink.camera && this.tracks.video));
+       // Above the cameras. On the first encoding only: it counts for the whole sender, and
+       // Chrome refuses every parameter if a later one carries its own.
+       p.encodings[0].priority = 'medium';
+@@ -399,42 +384,12 @@ export class MediaConnection {
+     });
+   }
+ 
+-  /** The raised limit of `nudge`, on the top encoding of the one sender that carries it. */
+-  raise(encodings, here) {
+-    const top = encodings.at(-1);
+-    if (here && top.maxBitrate) top.maxBitrate += this.nudged.steps * NUDGE_BPS;
+-  }
+-
+-  /** Have Chrome probe an uplink that may carry more than it believes: see `NUDGE_BPS`. */
+-  nudge(pair, sent, now, sending) {
+-    const estimate = pair?.availableOutgoingBitrate;
+-    if (!estimate) return;
+-    const { nudged } = this;
+-    const rtt = (pair.currentRoundTripTime || 0) * 1000;
+-    nudged.rtt = Math.min(nudged.rtt, rtt);
+-    const most = (encodings) => encodings.reduce((total, e) => total + e.maxBitrate, 0);
+-    // All there is to send, what the uplink gate has stopped included: that is held back too.
+-    // The screen at its own limit, which in AV1 is small and soon reached.
+-    const screen = this.screenAv1 ? [SCREEN_AV1] : this.lightScreen ? SCREEN : SCREEN.slice(1);
+-    const want = (sending.camera ? most(CAMERA) : 0) + (sending.screen ? most(screen) : 0);
+-    if (estimate >= want) {
+-      nudged.wait = NUDGE_WAIT_MS;
+-      return;
+-    }
+-    if (rtt > nudged.rtt + NUDGE_RTT_MS || sent?.fractionLost > NUDGE_LOSS || now < nudged.at) return;
+-    // The last one found more: soon again. It did not: later.
+-    if (nudged.from) nudged.wait = estimate > nudged.from * 1.2 ? NUDGE_WAIT_MS : Math.min(nudged.wait * 2, NUDGE_WAIT_MAX_MS);
+-    Object.assign(nudged, { at: now + nudged.wait, from: estimate, steps: (nudged.steps % NUDGE_STEPS) + 1 });
+-    this.sendParameters();
+-  }
+-
+   /** The device says it is on another network: what was learned about the old one is void. */
+   moved(reason) {
+     this.patientUntil = 0;
+     this.givenUp = null;
+     this.bothWait = BOTH_WAIT_MS;
+     this.bothSince = 0;
+-    this.nudged.rtt = Infinity;
+     // While joining there is nothing to restart, and nothing to save up for later.
+     if (!this.negotiated) return;
+     // Events come in pairs ('online', then 'change'): one restart answers both.
+@@ -508,7 +463,6 @@ export class MediaConnection {
+     this.watchShare(outbound, pair, now);
+     this.weighCamera(pair?.availableOutgoingBitrate);
+     this.watchDecoding(stats, inbound, now);
+-    this.nudge(pair, sent, now, sending);
+     if (now - this.reportedAt >= REPORT_MS) this.report(pair, inbound, now);
+   }
+ 

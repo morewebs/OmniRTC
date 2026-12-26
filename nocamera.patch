@@ -1,0 +1,936 @@
+diff --git a/crates/omnirtc-core/src/bwe.rs b/crates/omnirtc-core/src/bwe.rs
+index fc19fe0..adb1643 100644
+--- a/crates/omnirtc-core/src/bwe.rs
++++ b/crates/omnirtc-core/src/bwe.rs
+@@ -15,17 +15,6 @@ const BAD_FOR: Duration = Duration::from_secs(60);
+ const HEALED_AFTER: Duration = Duration::from_millis(700);
+ const HEALED_PACKETS: usize = 30;
+ const MIN_BPS: f64 = 80_000.0;
+-/// From the rate that overfilled it on, a link which loses nothing and has not been seen to carry
+-/// well over that rate is taken to carry more only this slowly.
+-/// Climbing untested, the estimate takes up a larger picture which does not fit, and on a link with
+-/// a deep queue all of that stands in front of the voice. A lossy one is left to climb: its queue
+-/// says little.
+-const PAST_PER_SECOND: f64 = 1.01;
+-const PAST_LOSS: f32 = 0.02;
+-/// Only on a link which carried this much when it was last full: from less, the slow range ends
+-/// before a large picture fits, so there is nothing to guard, and a link that has healed would
+-/// be found half a minute late.
+-const PAST_LEAST_BPS: f64 = 500_000.0;
+ const MAX_BPS: f64 = 8_000_000.0;
+ /// Standing queue that means we send more than the link carries.
+ const QUEUE_HIGH_MS: f64 = 60.0;
+@@ -386,16 +375,6 @@ impl BandwidthController {
+         }
+         let per_second: f64 = match self.ceiling {
+             None => 1.8,
+-            Some(ceiling)
+-                if ceiling >= PAST_LEAST_BPS
+-                    && loss < PAST_LOSS
+-                    && rates.is_some_and(|(delivered, _)| {
+-                        delivered < (ceiling * 1.1).min(self.estimate * 0.95)
+-                    })
+-                    && (ceiling..ceiling * 1.5).contains(&self.estimate) =>
+-            {
+-                PAST_PER_SECOND
+-            }
+             // Go gently near the rate that overfilled the link last time. Well past it without a
+             // queue, the link has evidently changed.
+             Some(ceiling) if (ceiling * 0.85..ceiling * 1.3).contains(&self.estimate) => 1.04,
+@@ -1098,29 +1077,6 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn a_narrow_link_that_healed_is_climbed_out_of_without_delay() {
+-        for seed in [1, 2, 3] {
+-            let start = Instant::now();
+-            let mut bwe = BandwidthController::new(start);
+-            let config = LinkConfig {
+-                rate_bps: Some(2_000_000),
+-                queue_us: 500_000,
+-                jitter_us: 5_000,
+-                ..LinkConfig::default()
+-            };
+-            let mut link = Link::new(config, seed);
+-            // A small picture: less than the estimate is all there is to send.
+-            let offered = |estimate: f64| estimate * 0.8;
+-            run(&mut bwe, start, 0, 10, &mut link, offered);
+-            link.config.rate_bps = Some(300_000);
+-            run(&mut bwe, start, 10, 15, &mut link, |estimate| estimate);
+-            link.config.rate_bps = Some(2_000_000);
+-            let back = run(&mut bwe, start, 25, 20, &mut link, offered);
+-            assert!(back.iter().any(|e| *e > 600_000.0), "{back:?}");
+-        }
+-    }
+-
+     #[test]
+     fn a_link_that_shrinks_to_a_crawl_is_not_a_longer_route() {
+         // The queue appears all at once and soon stands full, with little lost, because what is
+diff --git a/crates/omnirtc-core/src/pacer.rs b/crates/omnirtc-core/src/pacer.rs
+index ed3eea9..fd766e1 100644
+--- a/crates/omnirtc-core/src/pacer.rs
++++ b/crates/omnirtc-core/src/pacer.rs
+@@ -98,11 +98,6 @@ impl<T> Pacer<T> {
+         self.queues[class].iter().map(|q| q.bytes).sum()
+     }
+ 
+-    /// Whether anything of a class that waits is such.
+-    pub fn any(&self, class: usize, is: impl Fn(&T) -> bool) -> bool {
+-        self.queues[class].iter().any(|q| is(&q.item))
+-    }
+-
+     /// Throw away what of a class is no longer to be sent.
+     pub fn retain(&mut self, class: usize, mut keep: impl FnMut(&T) -> bool) {
+         self.queues[class].retain(|q| keep(&q.item));
+diff --git a/crates/omnirtc-core/src/repair.rs b/crates/omnirtc-core/src/repair.rs
+index c8806ba..a3103b7 100644
+--- a/crates/omnirtc-core/src/repair.rs
++++ b/crates/omnirtc-core/src/repair.rs
+@@ -71,9 +71,6 @@ pub enum Priority {
+     Voice,
+     /// A keyframe: nothing after it decodes without it.
+     Keyframe,
+-    /// A change to the shared screen. A still one changes by a hundred bytes at a time, and the
+-    /// picture stands from the first that is missing until a keyframe has crossed.
+-    Screen,
+     /// The base temporal layer, which later frames depend on.
+     Base,
+     /// Layers nothing depends on: losing them costs smoothness, not the picture.
+@@ -96,8 +93,6 @@ struct Bucket {
+     video: usize,
+     voice_repair: usize,
+     video_repair: usize,
+-    /// The part of it that went to changes of the shared screen.
+-    screen_repair: usize,
+     parity: usize,
+ }
+ 
+@@ -160,7 +155,7 @@ impl RepairBudget {
+             let video = share(sum.video, caps.video).min(total);
+             let limit = match priority {
+                 Priority::Keyframe => Some(total),
+-                Priority::Screen | Priority::Base => Some(video),
++                Priority::Base => Some(video),
+                 // Part of it stays free for what the picture depends on.
+                 _ => Some(video * 4 / 5),
+             };
+@@ -198,15 +193,7 @@ impl RepairBudget {
+             (all + sum.parity) as u64 + kept <= room.max(link / 5)
+                 || (own && (sum.voice_repair + bytes) as u64 <= link / 5)
+         });
+-        // A link that has just narrowed is full of what was sent before, and camera resends take the
+-        // fifth that repair may still have. A twentieth is the shared screen's own.
+-        let own = priority == Priority::Screen
+-            && purpose == Purpose::Resend
+-            && self.link_bps.is_some_and(|bps| {
+-                let window = BUCKET.as_millis() as u64 * BUCKETS as u64;
+-                (sum.screen_repair + bytes) as u64 <= bps * window / 8_000 / 20
+-            });
+-        if !(within && fits || own) {
++        if !(within && fits) {
+             self.totals.capped_bytes += bytes as u64;
+             return false;
+         }
+@@ -217,9 +204,6 @@ impl RepairBudget {
+             bucket.voice_repair += bytes;
+         } else {
+             bucket.video_repair += bytes;
+-            if priority == Priority::Screen {
+-                bucket.screen_repair += bytes;
+-            }
+         }
+         let total = match purpose {
+             Purpose::Resend => &mut self.totals.resent_bytes,
+@@ -267,7 +251,6 @@ impl RepairBudget {
+             video: a.video + b.video,
+             voice_repair: a.voice_repair + b.voice_repair,
+             video_repair: a.video_repair + b.video_repair,
+-            screen_repair: a.screen_repair + b.screen_repair,
+             parity: a.parity + b.parity,
+         })
+     }
+@@ -522,21 +505,6 @@ mod tests {
+         assert_eq!(copies, 92);
+     }
+ 
+-    #[test]
+-    fn a_change_of_the_screen_is_made_good_on_a_link_that_has_just_narrowed() {
+-        let now = Instant::now();
+-        let mut budget = RepairBudget::default();
+-        budget.media(false, 600_000, now);
+-        budget.set_link(300_000);
+-        while budget.ask(Purpose::Resend, Priority::Base, 1_000, now) {}
+-        let changes = (0..100)
+-            .filter(|_| budget.ask(Purpose::Resend, Priority::Screen, 125, now))
+-            .count();
+-        // A twentieth of the 75 kB that the link carries in the window.
+-        assert_eq!(changes, 30);
+-        assert!(!budget.ask(Purpose::Resend, Priority::Base, 125, now));
+-    }
+-
+     #[test]
+     fn a_resend_goes_once_a_round_trip_and_only_while_it_can_be_played() {
+         let start = Instant::now();
+diff --git a/crates/omnirtc-sfu/src/peer.rs b/crates/omnirtc-sfu/src/peer.rs
+index 26d4feb..2ab0a93 100644
+--- a/crates/omnirtc-sfu/src/peer.rs
++++ b/crates/omnirtc-sfu/src/peer.rs
+@@ -224,8 +224,6 @@ pub(crate) struct Peer {
+     pub room: bool,
+     pub bwe: BandwidthController,
+     pub pacer: Pacer<Queued>,
+-    /// When a packet of a screen's keyframe last left.
+-    pub keyframe_left: Option<Instant>,
+     /// What the cameras chosen for this peer cost: kept for them in the pacer.
+     pub camera_bps: u64,
+     /// What the voice sent to this peer takes of its link, packet headers included.
+@@ -236,8 +234,6 @@ pub(crate) struct Peer {
+     pub busy_since: Option<Instant>,
+     /// When open microphones last left no room for any picture, and what their sound took.
+     pub crowded_out: Option<Instant>,
+-    /// When a screen keyframe last began to hold the cameras back.
+-    pub crossing: Option<Instant>,
+     pub voice_then: u64,
+     /// Whether a paused picture is being sent to find out what the link carries.
+     pub tried: bool,
+@@ -245,10 +241,6 @@ pub(crate) struct Peer {
+     /// Set while the downlink loses so much that large layers would mostly arrive with holes: when
+     /// it was last not calm.
+     pub lossy: Option<Instant>,
+-    /// Set while it loses so much that the large camera picture would freeze more than the small
+-    /// one: a short round trip leaves time to send lost packets again, so this takes more loss
+-    /// than `lossy`. The same as `lossy` for a listener that is sent parity.
+-    pub small_cameras: Option<Instant>,
+     /// What this listener's link would have to carry for everything to be sent at its best.
+     pub want_bps: u64,
+     /// What was on the way is gone, after a change of path or a long silence: the video it
+@@ -549,16 +541,13 @@ impl Peer {
+             camera_bps: 0,
+             voice_wire_bps: 0,
+             pacer: Pacer::default(),
+-            keyframe_left: None,
+             idle_since: None,
+             busy_since: None,
+             crowded_out: None,
+-            crossing: None,
+             voice_then: 0,
+             tried: false,
+             allocator: Allocator::default(),
+             lossy: None,
+-            small_cameras: None,
+             want_bps: 0,
+             refresh: false,
+             holed: false,
+@@ -974,7 +963,7 @@ impl Peer {
+     }
+ 
+     /// Hand one packet to str0m, which adds the header extensions and encrypts.
+-    pub fn write(&mut self, packet: Queued, nackable: bool, now: Instant) {
++    pub fn write(&mut self, packet: Queued, nackable: bool) {
+         let mut api = self.rtc.direct_api();
+         let Some(stream) = api.stream_tx_by_mid(packet.mid, None) else {
+             return;
+@@ -993,14 +982,8 @@ impl Peer {
+                 // as they leave.
+                 stream.set_rtx_cache(1_024, Duration::from_secs(3), None);
+             }
+-            // A keyframe is worth a resend however long it queued here: without it there is no
+-            // picture until another has crossed the same link. So it ages from when it left.
+-            let born = match packet.priority {
+-                Priority::Keyframe => now,
+-                _ => packet.received_at,
+-            };
+             self.resends
+-                .sent(ssrc, packet.seq as u16, packet.priority, born);
++                .sent(ssrc, packet.seq as u16, packet.priority, packet.received_at);
+         }
+         let _ = stream.write_rtp(
+             packet.pt,
+diff --git a/crates/omnirtc-sfu/src/proving/mod.rs b/crates/omnirtc-sfu/src/proving/mod.rs
+index d311845..c371d83 100644
+--- a/crates/omnirtc-sfu/src/proving/mod.rs
++++ b/crates/omnirtc-sfu/src/proving/mod.rs
+@@ -837,32 +837,23 @@ fn a_narrow_lossy_link_is_left_to_resends() {
+ // How much less the picture stands for it is the scorecard's to say: str0m's random ids move
+ // frozen time too much from run to run to assert on a few of them.
+ #[test]
+-fn under_heavy_loss_and_a_long_round_trip_the_small_camera_picture_is_sent() {
+-    for seed in [1, 2, 3] {
+-        let score = run(&named("far-loss20", 20), Side::Listener, seed);
+-        assert!(score.camera.unwrap().high_pct < 40.0, "{score:?}");
+-    }
+-}
+-
+-/// With time to send a lost packet again several times over, a large frame still comes whole.
+-#[test]
+-fn under_heavy_loss_and_a_short_round_trip_the_large_camera_picture_stays() {
++fn under_heavy_loss_the_small_camera_picture_is_sent() {
+     for seed in [1, 2, 3] {
+         let score = run(&named("loss20", 20), Side::Listener, seed);
+-        assert!(score.camera.unwrap().high_pct > 80.0, "{score:?}");
++        assert!(score.camera.unwrap().high_pct < 40.0, "{score:?}");
+     }
+ }
+ 
+ #[test]
+ fn the_large_camera_picture_returns_some_time_after_the_loss_stops() {
+-    let mut profile = named("far-loss20", 40);
++    let mut profile = named("loss20", 40);
+     let clean = LinkConfig {
+         loss: 0.0,
+         ..profile.link.clone()
+     };
+-    profile.steps = vec![(15_000_000, Action::Set(clean))];
++    profile.steps = vec![(10_000_000, Action::Set(clean))];
+     for seed in [1, 2, 3] {
+-        // Small for the fifteen seconds of loss and a few more, large for the rest.
++        // Small for the ten seconds of loss and a few more, large for the rest.
+         let high = run(&profile, Side::Listener, seed).camera.unwrap().high_pct;
+         assert!((40.0..90.0).contains(&high), "{high}");
+     }
+@@ -995,20 +986,9 @@ fn upload(
+ fn a_bad_upload_is_asked_for_sparingly_and_the_picture_still_moves() {
+     let run = |name: &str| {
+         let link = uplinks().into_iter().find(|u| u.0 == name).unwrap().1;
+-        // One packet of a keyframe, lost for good, freezes a call for a second: a few calls alone
+-        // say little of how it goes on the whole.
+-        let runs: Vec<Score> = std::thread::scope(|scope| {
+-            let link = &link;
+-            let run = move |seed: u64| {
+-                let sends = Sends::CameraAndScreen;
+-                upload(15, "upload", link.clone(), sends, false, seed)
+-            };
+-            let runs: Vec<_> = (1..=12)
+-                .map(|seed| scope.spawn(move || run(seed)))
+-                .collect();
+-            runs.into_iter()
+-                .map(|run| run.join().expect("a run panicked"))
+-                .collect()
++        let runs = [1, 2, 3].map(|seed| {
++            let sends = Sends::CameraAndScreen;
++            upload(15, "upload", link.clone(), sends, false, seed)
+         });
+         Score::mean(&runs)
+     };
+@@ -1262,11 +1242,3 @@ fn a_flickering_link_keeps_its_voice_and_does_not_flap() {
+     }
+     assert!(heard > 95.5 && p95 < 450, "{heard} {p95}");
+ }
+-
+-/// Past the rate that overfilled a link, a larger picture taken up untried stands in a deep queue
+-/// in front of the voice: it waited 300 ms, one time in twenty, and once was silent for 1.7 s.
+-#[test]
+-fn a_deep_queue_is_not_filled_by_a_picture_taken_up_untried() {
+-    let score = seeds("bufferbloat", |_| {}, Options::default());
+-    assert!(score.p95_ms < 230 && score.silence_ms < 1_000, "{score:?}");
+-}
+diff --git a/crates/omnirtc-sfu/src/room.rs b/crates/omnirtc-sfu/src/room.rs
+index e00f8df..e92911a 100644
+--- a/crates/omnirtc-sfu/src/room.rs
++++ b/crates/omnirtc-sfu/src/room.rs
+@@ -41,8 +41,6 @@ const PACE_FLOOR: u64 = 300_000;
+ const AV1_BACK_AFTER: Duration = Duration::from_secs(30);
+ /// A link estimated below this keeps the voice its room while a screen keyframe is sent.
+ const VOICE_ROOM_BELOW: u64 = 800_000;
+-/// The cameras wait at most this long for a screen keyframe, and then have as long to themselves.
+-const HOLD_FOR: Duration = Duration::from_secs(3);
+ /// A screen goes to a sharper quality only where the room it has carries that one's keyframe within
+ /// this. Until the keyframe is through the screen stands still, and one that takes longer than
+ /// `PATIENCE` is thrown away for nothing.
+@@ -175,32 +173,19 @@ const ALLOCATE_EVERY: Duration = Duration::from_millis(200);
+ const SPEAKERS_EVERY: Duration = Duration::from_millis(300);
+ /// The speaker stays favoured this long after falling silent.
+ const SPEAKER_STICKS: Duration = Duration::from_secs(3);
+-/// A downlink losing more than this is lossy (see `Peer::lossy`). One losing more than it can make
+-/// good gets the small camera layers only: a frame of one packet usually arrives whole and one of
+-/// several then does not, and a picture that moves beats a sharp one that stands. What it can make
+-/// good is a matter of how often a lost packet can be sent again in time, see `lossy_from`, and is
+-/// never less than this. A single gap, as at a move or an outage, is not counted: it takes small
+-/// frames just the same.
++/// A downlink losing more than this gets the small camera layers only: a frame of one packet
++/// usually arrives whole and one of several usually does not, and a picture that moves beats a
++/// sharp one that stands. A single gap, as at a move or an outage, is not counted: it takes
++/// small frames just the same.
+ const LOSSY_FROM: f32 = 0.15;
+-/// It gets the large ones back once it has lost less than this part of the limit for `CALM` on
+-/// end: bad links lose in bouts, and every change of layer costs a keyframe.
+-const LOSSY_UNTIL: f32 = 0.55;
+-/// A packet sent again within this still has its frame shown before the picture seems to stand.
+-const IN_TIME: Duration = Duration::from_millis(400);
+-/// The share of packets that may still be missing after every resend there was time for.
+-const STILL_MISSING: f32 = 0.01;
+-/// Past this the large picture freezes more than the small one however quick the resends: measured
+-/// in Chrome, at 30 % loss and 40 or 80 ms round trip it still did.
+-const MOST_MADE_GOOD: f32 = 0.25;
++/// It gets the large ones back once it has lost less than this for `CALM` on end: bad links lose
++/// in bouts, and every change of layer costs a keyframe.
++const LOSSY_UNTIL: f32 = 0.08;
+ const CALM: Duration = Duration::from_secs(4);
+ /// Video that waited this long for its turn is stale: drop it and start from a new keyframe.
+ /// The screen waits much longer than a camera: its keyframe takes seconds on a weak link, and
+ /// one dropped half sent is only asked for again, without end.
+ const PATIENCE: [Duration; 2] = [Duration::from_secs(5), Duration::from_millis(600)];
+-/// A screen's keyframe that is on its way is finished: there is no picture until one is whole, and
+-/// another would have to cross the same link. What queued up behind it has had no chance to leave
+-/// either, so its patience starts when the keyframe has gone.
+-const KEYFRAME_PATIENCE: Duration = Duration::from_secs(15);
+ 
+ /// Whether a downlink still counts as lossy: since when it was last seen to be, `None` if not.
+ /// `loss` is `None` while there is too little feedback to tell; `scattered` leaves out a gap.
+@@ -208,31 +193,16 @@ fn lossy(
+     since: Option<Instant>,
+     loss: Option<f32>,
+     scattered: f32,
+-    from: f32,
+     now: Instant,
+ ) -> Option<Instant> {
+     match since {
+-        None => (scattered > from).then_some(now),
++        None => (scattered > LOSSY_FROM).then_some(now),
+         // Nothing measured, as just after a change of path, is not calm.
+-        Some(_) if loss.is_none_or(|loss| loss > from * LOSSY_UNTIL) => Some(now),
++        Some(_) if loss.is_none_or(|loss| loss > LOSSY_UNTIL) => Some(now),
+         Some(at) => (now.duration_since(at) < CALM).then_some(at),
+     }
+ }
+ 
+-/// The loss a downlink with this round trip makes good by resending: with time for `n` resends a
+-/// packet is still missing when all `n + 1` sendings were lost. Until the round trip is known
+-/// only heavier loss than any resending makes good counts: a verdict reached on a guess would
+-/// be held by the lower mark it is released at.
+-fn lossy_from(round_trip: Option<Duration>) -> f32 {
+-    let Some(round_trip) = round_trip else {
+-        return MOST_MADE_GOOD;
+-    };
+-    let resends = (IN_TIME.as_millis() / round_trip.as_millis().max(1)).min(8);
+-    STILL_MISSING
+-        .powf(1.0 / (1 + resends) as f32)
+-        .clamp(LOSSY_FROM, MOST_MADE_GOOD)
+-}
+-
+ /// How long nothing at all must have been sent before a paused picture is sent unaffordably. Talk
+ /// stops for a few seconds all the time, and the picture would be in the way when it resumes.
+ const TRIAL_AFTER: Duration = Duration::from_secs(10);
+@@ -632,7 +602,6 @@ impl Room {
+             let held = peer.lossy.is_some() || peer.allocator.holding(now);
+             if peer.bwe.healed(peer.want_bps, held, now) {
+                 peer.lossy = None;
+-                peer.small_cameras = None;
+                 peer.allocator.release(now);
+                 peer.listening.release();
+                 healed = true;
+@@ -760,24 +729,7 @@ impl Room {
+         let mut stale = Vec::new();
+         let mut dropped = HashSet::new();
+         for (class, patience) in PATIENCE.iter().enumerate() {
+-            let waited = peer.pacer.waiting(class, now);
+-            // Class 0 is the screen.
+-            let old = match class {
+-                0 if peer
+-                    .pacer
+-                    .any(0, |packet| packet.priority == Repair::Keyframe) =>
+-                {
+-                    waited > KEYFRAME_PATIENCE
+-                }
+-                0 => {
+-                    let since_keyframe = peer
+-                        .keyframe_left
+-                        .map(|at| now.saturating_duration_since(at));
+-                    waited.min(since_keyframe.unwrap_or(waited)) > *patience
+-                }
+-                _ => waited > *patience,
+-            };
+-            if old {
++            if peer.pacer.waiting(class, now) > *patience {
+                 for packet in peer.pacer.clear(class) {
+                     dropped.insert(packet.mid);
+                     stale.push(packet.source);
+@@ -806,37 +758,11 @@ impl Room {
+         } else {
+             (estimate * 5 / 4).max(PACE_FLOOR)
+         };
+-        // The shared screen is what a class needs. On a narrow link that also loses packets a
+-        // keyframe shared with the cameras does not get through, so nothing is kept for them while
+-        // it crosses. They take turns, or keyframe after keyframe would hold the cameras for good.
+-        let crossing = peer
+-            .pacer
+-            .any(0, |packet| packet.priority == Repair::Keyframe);
+-        peer.crossing = peer
+-            .crossing
+-            .filter(|at| now.saturating_duration_since(*at) < HOLD_FOR * 2)
+-            .or(crossing.then_some(now));
+-        let screens_turn = peer
+-            .crossing
+-            .is_some_and(|at| now.saturating_duration_since(at) < HOLD_FOR);
+-        let keep =
+-            match estimate < VOICE_ROOM_BELOW && peer.lossy.is_some() && crossing && screens_turn {
+-                true => 0,
+-                false => peer.camera_bps,
+-            };
+-        let ready = peer.pacer.drain(rate, keep, now);
++        let ready = peer.pacer.drain(rate, peer.camera_bps, now);
+         for packet in ready {
+             peer.traffic.bytes[3] += packet.payload.len() as u64;
+             let nackable = resends && !packet.covered;
+-            if packet.priority == Repair::Keyframe
+-                && peer
+-                    .subscriptions
+-                    .get(&packet.source)
+-                    .is_some_and(|sub| sub.kind == TrackKind::Screen)
+-            {
+-                peer.keyframe_left = Some(now);
+-            }
+-            peer.write(packet, nackable, now);
++            peer.write(packet, nackable);
+         }
+     }
+ 
+@@ -1030,16 +956,6 @@ impl Room {
+                         peer.subscriptions
+                             .iter()
+                             .find(|(_, sub)| sub.mid == request.mid)
+-                            // A screen's keyframe takes seconds to leave for a slow listener,
+-                            // which asks all that time. Another made meanwhile would only queue
+-                            // behind it until both are too old to send.
+-                            .filter(|(source, sub)| {
+-                                sub.kind != TrackKind::Screen
+-                                    || !peer.pacer.any(0, |packet| {
+-                                        packet.source == **source
+-                                            && packet.priority == Repair::Keyframe
+-                                    })
+-                            })
+                             .map(|(source, sub)| {
+                                 (source.clone(), sub.forward.current().unwrap_or(0))
+                             }),
+@@ -1334,7 +1250,6 @@ impl Room {
+                         covered: false,
+                     },
+                     false,
+-                    now,
+                 );
+             }
+             if listener.seen.insert((TrackKind::Audio, "out")) {
+@@ -1521,7 +1436,6 @@ impl Room {
+                 let keyframe = from.info.keyframe || keyframes.contains(&from.timestamp);
+                 let priority = match (keyframe, from.info.tid) {
+                     (true, _) => Repair::Keyframe,
+-                    (false, 0) if kind == TrackKind::Screen => Repair::Screen,
+                     (false, 0) => Repair::Base,
+                     _ => Repair::Upper,
+                 };
+@@ -1700,26 +1614,11 @@ impl Room {
+             })
+             .collect();
+         for listener in self.peers.values_mut() {
+-            // Parity has rules of its own for a lossy link: there the camera layers follow them.
+-            let protected = self.video_parity && !listener.protection.mids.is_empty();
+-            let from = if protected {
+-                LOSSY_FROM
+-            } else {
+-                lossy_from(listener.metrics.rtt_ms.map(Duration::from_millis))
+-            };
+             let bwe = &listener.bwe;
+             listener.lossy = lossy(
+                 listener.lossy,
+                 bwe.measured_loss(),
+                 bwe.scattered_loss(),
+-                LOSSY_FROM,
+-                now,
+-            );
+-            listener.small_cameras = lossy(
+-                listener.small_cameras,
+-                bwe.measured_loss(),
+-                bwe.scattered_loss(),
+-                from,
+                 now,
+             );
+             let heard: Vec<(bool, u64)> = listener
+@@ -1799,7 +1698,7 @@ impl Room {
+             listener.halves = if listener.room { halves } else { 0 };
+             // Parity is what keeps a large frame whole, so only without it is there a reason to
+             // hold the large camera layers back: never both against one loss.
+-            if listener.small_cameras.is_some() && listener.halves == 0 {
++            if listener.lossy.is_some() && listener.halves == 0 {
+                 for source in &mut sources {
+                     if listener.subscriptions[&source.key].kind == TrackKind::Camera {
+                         let smallest = source.options[0].0.spatial;
+@@ -2055,7 +1954,6 @@ fn send_packed(listener: &mut Peer, source: &Publication, mid: Mid, packed: Pack
+             covered: false,
+         },
+         false,
+-        now,
+     );
+ }
+ 
+@@ -2072,7 +1970,6 @@ mod lossy_tests {
+                 since,
+                 loss,
+                 loss.unwrap_or(0.0),
+-                LOSSY_FROM,
+                 start + ALLOCATE_EVERY * round,
+             );
+             switches += usize::from(next.is_some() != since.is_some());
+@@ -2103,17 +2000,7 @@ mod lossy_tests {
+     #[test]
+     fn a_single_gap_does_not_count() {
+         let start = Instant::now();
+-        assert_eq!(lossy(None, Some(0.27), 0.0, LOSSY_FROM, start), None);
+-    }
+-
+-    #[test]
+-    fn a_short_round_trip_makes_more_loss_good() {
+-        let at = |ms| lossy_from(Some(Duration::from_millis(ms)));
+-        assert_eq!(lossy_from(None), MOST_MADE_GOOD);
+-        assert_eq!(at(600), LOSSY_FROM);
+-        assert_eq!(at(300), LOSSY_FROM);
+-        assert!(at(150) > 0.2 && at(150) < 0.25);
+-        assert_eq!(at(40), MOST_MADE_GOOD);
++        assert_eq!(lossy(None, Some(0.27), 0.0, start), None);
+     }
+ 
+     #[test]
+diff --git a/crates/omnirtc-sfu/src/tests.rs b/crates/omnirtc-sfu/src/tests.rs
+index 4b08175..5f688ca 100644
+--- a/crates/omnirtc-sfu/src/tests.rs
++++ b/crates/omnirtc-sfu/src/tests.rs
+@@ -983,38 +983,6 @@ impl Net {
+             .unwrap();
+     }
+ 
+-    /// One AV1 keyframe of `packets` packets, the first numbered `seq`.
+-    fn large_av1_keyframe(&mut self, name: &str, mid: Mid, seq: u64, packets: u64) {
+-        let now = self.now;
+-        let client = self.client(name);
+-        let pt = client
+-            .rtc
+-            .codec_config()
+-            .params()
+-            .iter()
+-            .find(|p| p.spec().codec == Codec::Av1)
+-            .unwrap()
+-            .pt();
+-        let mut api = client.rtc.direct_api();
+-        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+-        for n in 0..packets {
+-            // N: a new sequence starts here. Z: this goes on from the packet before.
+-            let header = if n == 0 { 0x18 } else { 0x90 };
+-            stream
+-                .write_rtp(
+-                    pt,
+-                    SeqNo::from(seq + n),
+-                    seq as u32 * 9_000,
+-                    now,
+-                    n + 1 == packets,
+-                    ExtensionValues::default(),
+-                    false,
+-                    [vec![header], vec![0; 1_000]].concat(),
+-                )
+-                .unwrap();
+-        }
+-    }
+-
+     /// A publisher whose offer names AV1 first on its screen, as our client's does.
+     fn join_screen(&mut self, name: &'static str) -> Mid {
+         self.av1_first = true;
+@@ -1075,44 +1043,6 @@ fn codecs_of(sdp: &str, mid: Mid) -> Vec<String> {
+         .collect()
+ }
+ 
+-/// The publisher's keyframe is here at once and takes a slow listener seconds. Asked for another as
+-/// soon as it asks, the publisher fills the queue with keyframes none of which gets through.
+-#[test]
+-fn a_listener_still_being_sent_a_screen_keyframe_does_not_make_another() {
+-    let mut net = Net::new();
+-    let screen = net.join_screen("a");
+-    net.room.mark_screen_share_mid("a", &screen.to_string());
+-    net.join("b");
+-    net.run(Duration::from_secs(1));
+-    net.show_av1("a", screen, 100, true);
+-    net.run(Duration::from_millis(100));
+-    net.room.subscribe("b").unwrap();
+-    net.run(Duration::from_millis(200));
+-    net.answer_offers();
+-    net.run(Duration::from_millis(200));
+-    net.show_av1("a", screen, 101, true);
+-    net.run(Duration::from_secs(5));
+-    let ssrc = net
+-        .client("b")
+-        .ssrc
+-        .expect("the screen reaches the listener");
+-    let ask = |net: &mut Net| {
+-        net.client("a").keyframe_requests = 0;
+-        let mut api = net.client("b").rtc.direct_api();
+-        api.stream_rx(&ssrc)
+-            .unwrap()
+-            .request_keyframe(KeyframeRequestKind::Pli);
+-        net.run(Duration::from_millis(200));
+-        net.client("a").keyframe_requests
+-    };
+-    net.large_av1_keyframe("a", screen, 102, 300);
+-    net.run(Duration::from_millis(700));
+-    assert_eq!(ask(&mut net), 0);
+-    // All of it has left: what the listener asks for now is asked of the publisher.
+-    net.run(Duration::from_secs(5));
+-    assert_eq!(ask(&mut net), 1);
+-}
+-
+ #[test]
+ fn an_av1_screen_starts_on_a_keyframe_without_layers() {
+     let mut net = Net::new();
+diff --git a/packages/client/src/connection/connection.test.js b/packages/client/src/connection/connection.test.js
+index e293aa9..6e897a2 100644
+--- a/packages/client/src/connection/connection.test.js
++++ b/packages/client/src/connection/connection.test.js
+@@ -293,30 +293,6 @@ async function shared(kept) {
+   return { share, offered, parameters: sender.getParameters() };
+ }
+ 
+-test('the small camera quality is about 180 lines, whatever the camera gives', async () => {
+-  for (const [size, scale] of [[{ width: 640, height: 360 }, 2], [{ width: 1280, height: 720 }, 4], [{ width: 360, height: 640 }, 2], [{ width: 160, height: 120 }, 1], [{}, 2]]) {
+-    const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-    await media.start({ video: { getSettings: () => size } });
+-    media.close();
+-    const [small, large] = media.videoTx.sender.getParameters().encodings;
+-    assert.equal(small.scaleResolutionDownBy, scale, JSON.stringify(size));
+-    assert.equal(large.scaleResolutionDownBy, 1);
+-    assert.ok(small.maxBitrate < large.maxBitrate);
+-  }
+-});
+-
+-test('the camera goes before the screen only while the uplink has room', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: { getSettings: () => ({ width: 640, height: 360 }) } });
+-  const priority = () => media.videoTx.sender.getParameters().encodings[0].priority;
+-  const seen = [undefined, 500_000, 700_000, 500_000, 400_000, 500_000].map((estimate) => {
+-    media.weighCamera(estimate);
+-    return priority();
+-  });
+-  media.close();
+-  assert.deepEqual(seen, ['low', 'low', 'high', 'high', 'low', 'low']);
+-});
+-
+ test('the screen is sent sharp in two qualities, or as one where the browser keeps only one', async () => {
+   const two = await shared(2);
+   assert.deepEqual(two.offered.map((e) => [e.rid, e.scaleResolutionDownBy]), [['l', 1], ['h', 1]]);
+@@ -332,65 +308,6 @@ test('the screen is sent sharp in two qualities, or as one where the browser kee
+   assert.equal(one.parameters.encodings[0].maxFramerate, 15);
+ });
+ 
+-test('a healthy uplink that is holding video back has its limit raised, so that Chrome probes it', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: {} });
+-  media.close();
+-  const top = () => media.videoTx.sender.getParameters().encodings.at(-1).maxBitrate;
+-  const sending = { camera: true, screen: false };
+-  const pair = (availableOutgoingBitrate, currentRoundTripTime = 0.05) => ({ availableOutgoingBitrate, currentRoundTripTime });
+-  const nudge = (at, stats, sent) => {
+-    const before = top();
+-    media.nudge(stats, sent, at, sending);
+-    return top() > before;
+-  };
+-  assert.ok(!nudge(1000, pair(5_000_000)), 'nothing is held back');
+-  assert.ok(!nudge(2000, pair(300_000, 0.2)), 'something waits on the way');
+-  assert.ok(!nudge(3000, pair(300_000), { fractionLost: 0.1 }), 'it loses packets');
+-  assert.ok(nudge(4000, pair(300_000)));
+-  assert.ok(!nudge(5000, pair(300_000)), 'too soon again');
+-  assert.ok(nudge(7000, pair(300_000)));
+-  // It found nothing: the next one is later.
+-  assert.ok(!nudge(12_000, pair(300_000)));
+-  assert.ok(nudge(13_000, pair(300_000)));
+-});
+-
+-test('video stopped by the gate is held back, whatever the limit of an AV1 screen beside it', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: {}, share: { contentHint: '' } });
+-  media.close();
+-  media.screenAv1 = true;
+-  media.sendParameters();
+-  const top = () => media.shareTx.sender.getParameters().encodings.at(-1).maxBitrate;
+-  const pair = { availableOutgoingBitrate: 150_000, currentRoundTripTime: 0.05 };
+-  const before = top();
+-  assert.equal(before, 100_000);
+-  media.nudge(pair, undefined, 1000, { camera: false, screen: true });
+-  assert.equal(top(), before, 'the AV1 screen alone has all it may send');
+-  media.uplink.to(1, 1500, false);
+-  media.sendParameters();
+-  media.nudge(pair, undefined, 2000, { camera: true, screen: true });
+-  assert.ok(top() > before, 'the camera is stopped, and the screen carries the raised limit');
+-});
+-
+-test('the raised limit and the camera going first are set together, neither undoing the other', async () => {
+-  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: senders(2) });
+-  await media.start({ video: {} });
+-  media.close();
+-  const encodings = () => media.videoTx.sender.getParameters().encodings;
+-  media.sendParameters();
+-  const limit = encodings().at(-1).maxBitrate;
+-  media.nudge({ availableOutgoingBitrate: 700_000, currentRoundTripTime: 0.05 }, undefined, 1000, { camera: true, screen: false });
+-  const raised = encodings().at(-1).maxBitrate;
+-  assert.ok(raised > limit);
+-  media.weighCamera(700_000);
+-  assert.equal(encodings()[0].priority, 'high');
+-  assert.equal(encodings().at(-1).maxBitrate, raised);
+-  media.weighCamera(300_000);
+-  assert.equal(encodings()[0].priority, 'low');
+-  assert.equal(encodings().at(-1).maxBitrate, raised);
+-});
+-
+ /** Feed the gate a steady estimate every 100 ms for `ms`. */
+ function feed(gate, clock, estimate, ms) {
+   for (const end = clock.now + ms; clock.now < end; clock.now += 100) gate.update(estimate, clock.now);
+diff --git a/packages/client/src/connection/media.js b/packages/client/src/connection/media.js
+index e0d5642..5af8f79 100644
+--- a/packages/client/src/connection/media.js
++++ b/packages/client/src/connection/media.js
+@@ -44,17 +44,9 @@ const OUTAGE_LOST = 50;
+ // The first packets of a stream come unevenly.
+ const FIRST_PACKETS_MS = 2000;
+ 
+-// The small quality is about this many lines high whatever the camera gives (see `cameraLadder`):
+-// much smaller and a face is a smudge, and it is what a weak link is shown.
+-const SMALL_LINES = 180;
+-// Above this estimate the camera goes before the shared screen, whose text needs less than its share
+-// and would otherwise leave the large camera quality unsent on a 1 Mbit/s uplink. Below the lower
+-// one the browser's own division is better: the camera first only makes it arrive late there.
+-const CAMERA_FIRST_BPS = 600_000;
+-const CAMERA_LAST_BPS = 450_000;
+ const CAMERA = [
+-  { rid: 'l', scaleResolutionDownBy: 2, maxBitrate: 120_000, maxFramerate: 30, scalabilityMode: 'L1T3', active: true },
+-  { rid: 'h', scaleResolutionDownBy: 1, maxBitrate: 700_000, maxFramerate: 30, scalabilityMode: 'L1T2', active: true },
++  { rid: 'l', scaleResolutionDownBy: 4, maxBitrate: 120_000, maxFramerate: 15, scalabilityMode: 'L1T2', active: true },
++  { rid: 'h', scaleResolutionDownBy: 1, maxBitrate: 600_000, maxFramerate: 24, scalabilityMode: 'L1T2', active: true },
+ ];
+ // Two qualities at full size, so text stays sharp on a weak link: a slow one gives up motion,
+ // not pixels. The server picks per listener.
+@@ -84,25 +76,6 @@ const SHARP_NEEDS_BPS = 400_000;
+ const BOTH_WAIT_MS = 8000;
+ const BOTH_WAIT_MAX_MS = 120_000;
+ 
+-/** CAMERA for this camera: the scale that makes the small one, whichever way the phone is held. */
+-function cameraLadder(track) {
+-  const { width, height } = track?.getSettings?.() || {};
+-  const lines = Math.min(width, height);
+-  if (!(lines > 0)) return CAMERA;
+-  return [{ ...CAMERA[0], scaleResolutionDownBy: Math.max(1, lines / SMALL_LINES) }, CAMERA[1]];
+-}
+-
+-// After an uplink heals, Chrome's estimate of it grows by a few percent a second. But Chrome
+-// probes at once, up to twice the estimate and further while that passes, whenever the most it
+-// may send goes up. So while video is held back and nothing is wrong with the uplink, that limit
+-// is raised by a hair, soon at first and then more rarely.
+-const NUDGE_BPS = 1000;
+-const NUDGE_STEPS = 20;
+-const NUDGE_WAIT_MS = 3000;
+-const NUDGE_WAIT_MAX_MS = 8000;
+-const NUDGE_RTT_MS = 30; // this much over the best round trip, and something waits on the way
+-const NUDGE_LOSS = 0.02;
+-
+ /** The browser's encodings given our settings by rid; a single one is the large one. */
+ function tune(encodings, wanted, layered) {
+   encodings.forEach((encoding, i) => {
+@@ -184,14 +157,12 @@ export class MediaConnection {
+     this.fadedUntil = 0;
+     this.patchedUntil = 0;
+     this.layered = true; // the browser takes scalability modes
+-    this.cameraFirst = false; // the uplink has room for the camera before the screen
+     this.lightScreen = true; // the screen's slow quality is sent beside the sharp one
+     this.screenAv1 = false; // the server has us send the screen in AV1
+     this.decoding = new Map(); // mid -> {at, received, decoded, time, bad} of an AV1 screen
+     this.screenSeen = null; // since when the sharp one has been still, or there has been room
+     this.bothWait = BOTH_WAIT_MS;
+     this.bothSince = 0; // when both were last taken back
+-    this.nudged = { steps: 0, at: 0, wait: NUDGE_WAIT_MS, from: 0, rtt: Infinity };
+     this.reportedAt = Date.now();
+   }
+ 
+@@ -373,10 +344,8 @@ export class MediaConnection {
+     };
+     set(this.videoTx.sender, (p) => {
+       p.degradationPreference = 'balanced';
+-      tune(p.encodings, cameraLadder(this.tracks.video), this.layered);
+-      p.encodings[0].priority = this.cameraFirst ? 'high' : 'low';
++      tune(p.encodings, CAMERA, this.layered);
+       p.encodings.forEach((encoding) => { encoding.active = this.uplink.camera; });
+-      this.raise(p.encodings, this.uplink.camera && !!this.tracks.video);
+     });
+     set(this.shareTx.sender, (p) => {
+       // Text has to stay readable: give up frame rate before resolution.
+@@ -388,8 +357,6 @@ export class MediaConnection {
+         Object.assign(p.encodings.at(-1), av1, this.layered && { scalabilityMode });
+       }
+       if (p.encodings.length > 1) p.encodings[0].active = this.uplink.screen && this.lightScreen && !this.screenAv1;
+-      // After the AV1 settings, which carry a limit of their own.
+-      this.raise(p.encodings, this.uplink.screen && !(this.uplink.camera && this.tracks.video));
+       // Above the cameras. On the first encoding only: it counts for the whole sender, and
+       // Chrome refuses every parameter if a later one carries its own.
+       p.encodings[0].priority = 'medium';
+@@ -399,42 +366,12 @@ export class MediaConnection {
+     });
+   }
+ 
+-  /** The raised limit of `nudge`, on the top encoding of the one sender that carries it. */
+-  raise(encodings, here) {
+-    const top = encodings.at(-1);
+-    if (here && top.maxBitrate) top.maxBitrate += this.nudged.steps * NUDGE_BPS;
+-  }
+-
+-  /** Have Chrome probe an uplink that may carry more than it believes: see `NUDGE_BPS`. */
+-  nudge(pair, sent, now, sending) {
+-    const estimate = pair?.availableOutgoingBitrate;
+-    if (!estimate) return;
+-    const { nudged } = this;
+-    const rtt = (pair.currentRoundTripTime || 0) * 1000;
+-    nudged.rtt = Math.min(nudged.rtt, rtt);
+-    const most = (encodings) => encodings.reduce((total, e) => total + e.maxBitrate, 0);
+-    // All there is to send, what the uplink gate has stopped included: that is held back too.
+-    // The screen at its own limit, which in AV1 is small and soon reached.
+-    const screen = this.screenAv1 ? [SCREEN_AV1] : this.lightScreen ? SCREEN : SCREEN.slice(1);
+-    const want = (sending.camera ? most(CAMERA) : 0) + (sending.screen ? most(screen) : 0);
+-    if (estimate >= want) {
+-      nudged.wait = NUDGE_WAIT_MS;
+-      return;
+-    }
+-    if (rtt > nudged.rtt + NUDGE_RTT_MS || sent?.fractionLost > NUDGE_LOSS || now < nudged.at) return;
+-    // The last one found more: soon again. It did not: later.
+-    if (nudged.from) nudged.wait = estimate > nudged.from * 1.2 ? NUDGE_WAIT_MS : Math.min(nudged.wait * 2, NUDGE_WAIT_MAX_MS);
+-    Object.assign(nudged, { at: now + nudged.wait, from: estimate, steps: (nudged.steps % NUDGE_STEPS) + 1 });
+-    this.sendParameters();
+-  }
+-
+   /** The device says it is on another network: what was learned about the old one is void. */
+   moved(reason) {
+     this.patientUntil = 0;
+     this.givenUp = null;
+     this.bothWait = BOTH_WAIT_MS;
+     this.bothSince = 0;
+-    this.nudged.rtt = Infinity;
+     // While joining there is nothing to restart, and nothing to save up for later.
+     if (!this.negotiated) return;
+     // Events come in pairs ('online', then 'change'): one restart answers both.
+@@ -506,9 +443,7 @@ export class MediaConnection {
+     if (this.redWorker && sent) this.watchUplink(sent, this.roomForVoice(pair, sending));
+     this.keepOneQuality();
+     this.watchShare(outbound, pair, now);
+-    this.weighCamera(pair?.availableOutgoingBitrate);
+     this.watchDecoding(stats, inbound, now);
+-    this.nudge(pair, sent, now, sending);
+     if (now - this.reportedAt >= REPORT_MS) this.report(pair, inbound, now);
+   }
+ 
+@@ -577,15 +512,6 @@ export class MediaConnection {
+     }
+   }
+ 
+-  /** Put the camera before the screen while the uplink has room for that. */
+-  weighCamera(estimate) {
+-    if (!(estimate > 0)) return;
+-    const first = estimate >= (this.cameraFirst ? CAMERA_LAST_BPS : CAMERA_FIRST_BPS);
+-    if (first === this.cameraFirst) return;
+-    this.cameraFirst = first;
+-    this.sendParameters();
+-  }
+-
+   /** Give up the slow screen quality while it is all that leaves; take it back with room. */
+   watchShare(outbound, pair, now) {
+     if (!this.tracks.share || !pair || this.screenAv1) return;

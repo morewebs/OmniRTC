@@ -14,8 +14,10 @@ omnirtc-core = { path = "crates/omnirtc-core", version = "0.1.0" }
 omnirtc-voice = { path = "crates/omnirtc-voice", version = "0.1.0" }
 omnirtc-sim = { path = "crates/omnirtc-sim", version = "0.1.0" }
 str0m = { version = "0.16", default-features = false, features = ["rust-crypto"] }
-tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 dashmap = "6.1"
+# A newer DTLS than str0m 0.16 ships with: see crates/omnirtc-sfu/src/dtls.rs.
+dimpl = { version = "0.10", default-features = false, features = ["rust-crypto"] }
 tracing = "0.1"
 
 [workspace.lints.rust]

@@ -1,0 +1,295 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>lab</title>
+<body>
+<script type="module">
+import { MediaConnection } from '/client/index.js';
+
+const lab = window.lab = { log: [], errors: [], frames: [], checks: {}, receivers: {} };
+const post = async (path, body = '') => (await fetch(path, { method: 'POST', body })).text();
+
+// ---------------------------------------------------------------- pictures that can be checked
+// A frame says its own number in two rows of black and white blocks, so the receiving side can
+// draw what it should have got and compare. The rest moves, and noise at the bottom costs bits.
+function draw(ctx, w, h, n) {
+  ctx.fillStyle = 'rgb(128,128,128)';
+  ctx.fillRect(0, 0, w, h);
+  for (let bit = 0; bit < 16; bit++) {
+    for (const [row, value] of [[0, (n >> bit) & 1], [1, 1 - ((n >> bit) & 1)]]) {
+      ctx.fillStyle = value ? '#fff' : '#000';
+      ctx.fillRect((bit * w) / 16, (row * h) / 8, w / 16, h / 8);
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    ctx.fillStyle = `rgb(${40 * i},${40 * i},${40 * i})`;
+    const x = ((n * (3 + i) + i * 97) % 320) / 320;
+    ctx.fillRect(x * w * 0.85, h * (0.28 + 0.06 * i), w * 0.15, h * 0.1);
+  }
+  let seed = (n * 2654435761) >>> 0;
+  for (let y = Math.floor(h * 0.75); y < h; y += 8) {
+    for (let x = 0; x < w; x += 8) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const v = seed >>> 24;
+      ctx.fillStyle = `rgb(${v},${v},${v})`;
+      ctx.fillRect(x, y, 8, 8);
+    }
+  }
+}
+
+function camera(w = 640, h = 360, fps = 24) {
+  const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const ctx = canvas.getContext('2d');
+  let n = 0;
+  draw(ctx, w, h, n);
+  setInterval(() => draw(ctx, w, h, (n = (n + 1) & 0xffff)), 1000 / fps);
+  return canvas.captureStream(fps).getVideoTracks()[0];
+}
+
+// Screen-like content: a slide, a page of text, or code, changed every `every` seconds.
+const WORDS = 'the network loses packets and the picture must stay readable while voice keeps going over a weak link which carries about one megabit'.split(' ');
+function screenPage(ctx, w, h, kind, page) {
+  let seed = page * 7919 + 17;
+  const next = (n) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 16) % n;
+  const words = (count) => Array.from({ length: count }, () => WORDS[next(WORDS.length)]).join(' ');
+  ctx.textBaseline = 'top';
+  if (kind === 'slide') {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#1f4e99';
+    ctx.fillRect(0, 0, w, h * 0.16);
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${h / 14}px sans-serif`;
+    ctx.fillText(`Page ${page}: ${words(4)}`, w * 0.04, h * 0.045);
+    ctx.fillStyle = '#222';
+    ctx.font = `${h / 24}px sans-serif`;
+    for (let i = 0; i < 6; i++) ctx.fillText(`• ${words(6)}`, w * 0.06, h * (0.24 + 0.1 * i));
+    for (let i = 0; i < 5; i++) {
+      ctx.fillStyle = `hsl(${i * 67},60%,50%)`;
+      const tall = (h * (10 + next(20))) / 100;
+      ctx.fillRect(w * (0.68 + 0.055 * i), h * 0.9 - tall, w * 0.04, tall);
+    }
+  } else if (kind === 'document') {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#111';
+    ctx.font = `${Math.round(h / 52)}px serif`;
+    for (let y = h * 0.04; y < h * 0.96; y += h / 38) ctx.fillText(words(18 + next(4)), w * 0.08, y);
+  } else {
+    ctx.fillStyle = '#1e1e1e';
+    ctx.fillRect(0, 0, w, h);
+    ctx.font = `${Math.round(h / 55)}px monospace`;
+    const colors = ['#569cd6', '#ce9178', '#d4d4d4', '#4ec9b0', '#dcdcaa', '#6a9955'];
+    for (let line = 0, y = 8; y < h - 8; y += h / 42, line++) {
+      ctx.fillStyle = '#858585';
+      ctx.fillText(String(line + page), 8, y);
+      let x = 60 + 24 * next(4);
+      for (let i = 0; i < 3 + next(6); i++) {
+        ctx.fillStyle = colors[next(colors.length)];
+        const text = `${WORDS[next(WORDS.length)]}${['(', ')', ' =', ';', '.', ' {'][next(6)]} `;
+        ctx.fillText(text, x, y);
+        x += ctx.measureText(text).width;
+      }
+    }
+  }
+}
+
+function screen(kind = 'slide', w = 1280, h = 720, every = 4) {
+  const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const ctx = canvas.getContext('2d');
+  let tick = 0;
+  let page = 1;
+  lab.page = () => page;
+  screenPage(ctx, w, h, kind, page);
+  // Redrawn often, as a screen capture is; only a pointer moves between pages.
+  setInterval(() => {
+    tick++;
+    if (every && tick % (every * 15) === 0) page++;
+    screenPage(ctx, w, h, kind, page);
+    ctx.fillStyle = '#f00';
+    ctx.fillRect((tick * 9) % (w - 8), h - 6, 8, 6);
+  }, 1000 / 15);
+  return canvas.captureStream(15).getVideoTracks()[0];
+}
+
+// ---------------------------------------------------------------- what arrives
+const W = 320;
+const H = 180;
+function check(mid, track) {
+  const video = Object.assign(document.createElement('video'), { muted: true, autoplay: true, playsInline: true });
+  video.srcObject = new MediaStream([track]);
+  document.body.append(video);
+  video.play().catch(() => {});
+  const make = () => Object.assign(document.createElement('canvas'), { width: W, height: H }).getContext('2d', { willReadFrequently: true });
+  const got = make();
+  const want = make();
+  const full = Object.assign(document.createElement('canvas'), { width: 640, height: 360 }).getContext('2d');
+  const result = lab.checks[mid] = { video, checked: 0, unreadable: 0, bad: 0, errorSum: 0, worst: 0, widths: {} };
+  const look = () => {
+    if (!video.videoWidth) return;
+    got.drawImage(video, 0, 0, W, H);
+    const pixels = got.getImageData(0, 0, W, H).data;
+    const at = (x, y) => pixels[(y * W + x) * 4 + 1];
+    let n = 0;
+    let sure = true;
+    for (let bit = 0; bit < 16; bit++) {
+      const x = bit * 20 + 10;
+      const one = at(x, 11) > 128;
+      if (one === at(x, 34) > 128) sure = false;
+      n |= one << bit;
+    }
+    result.checked++;
+    result.widths[video.videoWidth] = (result.widths[video.videoWidth] || 0) + 1;
+    if (!sure) { result.unreadable++; return; }
+    draw(full, 640, 360, n);
+    want.drawImage(full.canvas, 0, 0, W, H);
+    const right = want.getImageData(0, 0, W, H).data;
+    let sum = 0;
+    const count = W * Math.floor(H * 0.72);
+    for (let i = 0; i < count; i++) sum += Math.abs(pixels[i * 4 + 1] - right[i * 4 + 1]);
+    const error = sum / count;
+    result.errorSum += error;
+    result.worst = Math.max(result.worst, error);
+    if (error > 12) result.bad++;
+  };
+  if (video.requestVideoFrameCallback) {
+    const each = () => { look(); video.requestVideoFrameCallback(each); };
+    video.requestVideoFrameCallback(each);
+  } else {
+    setInterval(look, 50);
+  }
+}
+
+// ---------------------------------------------------------------- the connection
+lab.start = async ({ peer, source, kind, fps, every, watchFrames = true, audio = true }) => {
+  lab.port = +(await post(`/join?peer=${peer}`));
+  let chain = Promise.resolve();
+  const connection = lab.connection = new MediaConnection({
+    iceServers: [],
+    send: (message) => {
+      chain = chain.then(async () => {
+        if (message.type === 'screen') await post(`/screen?peer=${peer}&mid=${message.mid}`);
+        if (message.type === 'subscribe') await post(`/subscribe?peer=${peer}`);
+        if (message.type === 'answer') await post(`/answer?peer=${peer}`, message.sdp);
+        if (message.type === 'offer') {
+          const sdp = await post(`/offer?peer=${peer}`, message.sdp);
+          lab.firstOffer = message.sdp;
+          lab.firstAnswer = sdp;
+          if (sdp.startsWith('error')) lab.errors.push(sdp);
+          else connection.signal({ type: 'answer', sdp });
+        }
+      }).catch((error) => lab.errors.push(String(error)));
+      return true;
+    },
+    onChange: () => {},
+    onFailed: () => lab.errors.push('failed'),
+    log: (name, data) => lab.log.push([name, data]),
+  });
+  connection.pc.addEventListener('track', ({ track, transceiver }) => {
+    if (track.kind !== 'video') return;
+    lab.receivers[transceiver.mid] = transceiver.receiver;
+    if (watchFrames) check(transceiver.mid, track);
+  });
+  // A refusal is something to report: the client itself swallows it.
+  const set = RTCRtpSender.prototype.setParameters;
+  RTCRtpSender.prototype.setParameters = function (parameters, ...rest) {
+    return set.call(this, parameters, ...rest).catch((error) => {
+      lab.errors.push(`setParameters(${this.track?.kind}): ${error.name}: ${error.message}`);
+      throw error;
+    });
+  };
+  const tracks = {};
+  if (source === 'camera' || source === 'both') tracks.video = camera(640, 360, fps);
+  if (source !== 'camera' && source) tracks.share = screen(kind, 1280, 720, every);
+  if (audio) {
+    // A tone into a stream that is never played: a call always has a microphone beside its video.
+    const context = new AudioContext();
+    const tone = context.createOscillator();
+    const out = context.createMediaStreamDestination();
+    tone.connect(out);
+    tone.start();
+    tracks.audio = out.stream.getAudioTracks()[0];
+  }
+  const started = connection.start(tracks);
+  if (tracks.share && window.RTCRtpScriptTransform) watchEncoder(connection.shareTx.sender);
+  await started;
+  setInterval(async () => {
+    const text = await post(`/poll?peer=${peer}`);
+    if (!text) return;
+    const [first, ...sdp] = text.split('\n');
+    const list = first ? first.split(';').map((t) => t.split(',')).map(([mid, participant_id, kind]) => ({ mid, participant_id, kind })) : [];
+    lab.offer = sdp.join('\n');
+    await connection.signal({ type: 'offer', sdp: lab.offer, tracks: list });
+    lab.answer = connection.pc.localDescription.sdp;
+  }, 200);
+};
+
+// Every encoded frame the browser makes, before it is packetized.
+function watchEncoder(sender) {
+  const code = `onrtctransform = ({ transformer: t }) => t.readable.pipeThrough(new TransformStream({ transform(frame, out) {
+    const m = frame.getMetadata();
+    postMessage({ type: frame.type, bytes: frame.data.byteLength, ssrc: m.synchronizationSource, width: m.width, temporal: m.temporalIndex, rid: m.rid, at: performance.now() });
+    out.enqueue(frame);
+  } })).pipeTo(t.writable);`;
+  const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+  worker.onmessage = ({ data }) => lab.frames.push({ ...data, page: lab.page?.() });
+  sender.transform = new RTCRtpScriptTransform(worker);
+}
+
+/** Ask the browser's encoder for a keyframe of every screen encoding. */
+lab.keyframe = async () => {
+  const sender = lab.connection.shareTx.sender;
+  const parameters = sender.getParameters();
+  await sender.setParameters(parameters, { encodingOptions: parameters.encodings.map(() => ({ keyFrame: true })) });
+};
+
+/** How far the picture of an unchanging screen is from what was drawn, at full size. */
+lab.sharpness = (kind) => {
+  const { video } = Object.values(lab.checks).find((c) => c.video.videoWidth);
+  const make = () => Object.assign(document.createElement('canvas'), { width: 1280, height: 720 }).getContext('2d', { willReadFrequently: true });
+  const got = make();
+  const want = make();
+  got.drawImage(video, 0, 0, 1280, 720);
+  screenPage(want, 1280, 720, kind, 1);
+  const a = got.getImageData(0, 0, 1280, 704).data;
+  const b = want.getImageData(0, 0, 1280, 704).data;
+  let sum = 0;
+  let edge = 0;
+  let edges = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    const error = Math.abs(a[i + 1] - b[i + 1]);
+    sum += error;
+    // Where the drawing changes from one pixel to the next: the strokes of the letters.
+    if (i >= 4 && Math.abs(b[i + 1] - b[i - 3]) > 64) { edge += error; edges++; }
+  }
+  const crop = Object.assign(document.createElement('canvas'), { width: 480, height: 120 });
+  crop.getContext('2d').drawImage(got.canvas, 0, 0, 480, 240, 0, 0, 480, 120);
+  const native = Object.assign(document.createElement('canvas'), { width: 480, height: 200 });
+  native.getContext('2d').drawImage(got.canvas, 40, 120, 480, 200, 0, 0, 480, 200);
+  return { width: video.videoWidth, error: sum / (a.length / 4), edgeError: edge / edges, crop: native.toDataURL() };
+};
+
+lab.stats = async () => {
+  const out = { inbound: [], outbound: [] };
+  const report = await lab.connection.pc.getStats();
+  report.forEach((r) => {
+    if (r.kind !== 'video') return;
+    const codec = report.get(r.codecId);
+    const row = { ...r, codec: codec && `${codec.mimeType}/${codec.payloadType}` };
+    if (r.type === 'inbound-rtp') out.inbound.push(row);
+    if (r.type === 'outbound-rtp') out.outbound.push(row);
+  });
+  report.forEach((r) => {
+    if (r.type === 'remote-inbound-rtp' && r.kind === 'video') (out.remote ||= []).push(`lost ${r.packetsLost} frac ${r.fractionLost} rtt ${r.roundTripTime}`);
+    if (r.type === 'transport' && r.selectedCandidatePairId) {
+      const pair = report.get(r.selectedCandidatePairId);
+      const at = report.get(pair.localCandidateId);
+      out.available = Math.round((pair.availableOutgoingBitrate || 0) / 1000);
+      out.path = `${at.address} changes ${r.selectedCandidatePairChanges} rtt ${pair.currentRoundTripTime}`;
+    }
+  });
+  out.checks = Object.fromEntries(Object.entries(lab.checks).map(([mid, { video, ...rest }]) => [mid, rest]));
+  out.errors = lab.errors;
+  return out;
+};
+lab.ready = true;
+</script>

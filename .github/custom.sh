@@ -1,0 +1,1 @@
+for r in 1 2 3 4 5 6; do bash bench/arena/run.sh $((SHARD*10+r)) --contestants omnirtc,omnirtc-b,omnirtc-c --conditions 300kbit --directions up; for f in out/omnirtc-server-l*.log; do cp $f ${f%.log}-r$r.txtlog; done; done

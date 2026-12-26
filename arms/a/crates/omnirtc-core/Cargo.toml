@@ -1,0 +1,14 @@
+[package]
+name = "omnirtc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OmniRTC transport decisions: bandwidth, priority, pacing, repair and path changes"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+omnirtc-sim.workspace = true

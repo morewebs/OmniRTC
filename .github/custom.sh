@@ -1,0 +1,4 @@
+A=$(( (SHARD-1)/2 )); M=$(( (SHARD-1)%2 )); case $A in 0) N=now;; 1) N=flow; node hold.mjs flow;; 2) N=cap1500; node hold.mjs cap 1500;; 3) N=cap3000; node hold.mjs cap 3000;; 4) N=flow+cap; node hold.mjs flow+cap 1500;; esac || exit 1
+if [ $M = 0 ]; then cargo test --release -p omnirtc-sfu --lib --no-run 2>&1 | grep -E "^error" -A8
+ for i in $(seq 40); do cargo test --release -p omnirtc-sfu --lib -- --exact proving::a_camera_keeps_moving_on_a_link_too_slow_for_the_screen --nocapture 2>&1 | grep -E "^[0-9.]+ \[" | head -1 | cut -d' ' -f1 | cut -c1-5; done | sort -n | tr '\n' ' ' | sed "s/^/MEANS $N /"; echo
+else SCORE=300kbit,300kbit-loss10,300kbit-loss30,1mbit-loss10,1mbit-loss30,loss20,rate-steps,mobile SEEDS=40 cargo test --release -q -p omnirtc-sfu scorecard -- --ignored --nocapture 2>&1 | grep -E "^CSV,down|^error" | sed "s/^/$N /"; fi

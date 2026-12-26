@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 omnirtc-core.workspace = true
 str0m.workspace = true
+dimpl.workspace = true
 tokio.workspace = true
 dashmap.workspace = true
 tracing.workspace = true

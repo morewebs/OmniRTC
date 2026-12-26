@@ -1,0 +1,1 @@
+bash variants/runF.sh

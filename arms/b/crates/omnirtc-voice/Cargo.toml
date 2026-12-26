@@ -1,0 +1,11 @@
+[package]
+name = "omnirtc-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OmniRTC voice protection: packet format, error correction and jitter buffer"
+
+[lints]
+workspace = true
+
+[dependencies]

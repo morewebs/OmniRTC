@@ -1,0 +1,125 @@
+diff --git a/crates/omnirtc-core/src/pacer.rs b/crates/omnirtc-core/src/pacer.rs
+index fd766e1..ed3eea9 100644
+--- a/crates/omnirtc-core/src/pacer.rs
++++ b/crates/omnirtc-core/src/pacer.rs
+@@ -98,6 +98,11 @@ impl<T> Pacer<T> {
+         self.queues[class].iter().map(|q| q.bytes).sum()
+     }
+ 
++    /// Whether anything of a class that waits is such.
++    pub fn any(&self, class: usize, is: impl Fn(&T) -> bool) -> bool {
++        self.queues[class].iter().any(|q| is(&q.item))
++    }
++
+     /// Throw away what of a class is no longer to be sent.
+     pub fn retain(&mut self, class: usize, mut keep: impl FnMut(&T) -> bool) {
+         self.queues[class].retain(|q| keep(&q.item));
+diff --git a/crates/omnirtc-sfu/src/room.rs b/crates/omnirtc-sfu/src/room.rs
+index e92911a..9445978 100644
+--- a/crates/omnirtc-sfu/src/room.rs
++++ b/crates/omnirtc-sfu/src/room.rs
+@@ -956,6 +956,16 @@ impl Room {
+                         peer.subscriptions
+                             .iter()
+                             .find(|(_, sub)| sub.mid == request.mid)
++                            // A screen's keyframe takes seconds to leave for a slow listener,
++                            // which asks all that time. Another made meanwhile would only queue
++                            // behind it until both are too old to send.
++                            .filter(|(source, sub)| {
++                                sub.kind != TrackKind::Screen
++                                    || !peer.pacer.any(0, |packet| {
++                                        packet.source == **source
++                                            && packet.priority == Repair::Keyframe
++                                    })
++                            })
+                             .map(|(source, sub)| {
+                                 (source.clone(), sub.forward.current().unwrap_or(0))
+                             }),
+diff --git a/crates/omnirtc-sfu/src/tests.rs b/crates/omnirtc-sfu/src/tests.rs
+index 5f688ca..4b08175 100644
+--- a/crates/omnirtc-sfu/src/tests.rs
++++ b/crates/omnirtc-sfu/src/tests.rs
+@@ -983,6 +983,38 @@ impl Net {
+             .unwrap();
+     }
+ 
++    /// One AV1 keyframe of `packets` packets, the first numbered `seq`.
++    fn large_av1_keyframe(&mut self, name: &str, mid: Mid, seq: u64, packets: u64) {
++        let now = self.now;
++        let client = self.client(name);
++        let pt = client
++            .rtc
++            .codec_config()
++            .params()
++            .iter()
++            .find(|p| p.spec().codec == Codec::Av1)
++            .unwrap()
++            .pt();
++        let mut api = client.rtc.direct_api();
++        let stream = api.stream_tx_by_mid(mid, None).unwrap();
++        for n in 0..packets {
++            // N: a new sequence starts here. Z: this goes on from the packet before.
++            let header = if n == 0 { 0x18 } else { 0x90 };
++            stream
++                .write_rtp(
++                    pt,
++                    SeqNo::from(seq + n),
++                    seq as u32 * 9_000,
++                    now,
++                    n + 1 == packets,
++                    ExtensionValues::default(),
++                    false,
++                    [vec![header], vec![0; 1_000]].concat(),
++                )
++                .unwrap();
++        }
++    }
++
+     /// A publisher whose offer names AV1 first on its screen, as our client's does.
+     fn join_screen(&mut self, name: &'static str) -> Mid {
+         self.av1_first = true;
+@@ -1043,6 +1075,44 @@ fn codecs_of(sdp: &str, mid: Mid) -> Vec<String> {
+         .collect()
+ }
+ 
++/// The publisher's keyframe is here at once and takes a slow listener seconds. Asked for another as
++/// soon as it asks, the publisher fills the queue with keyframes none of which gets through.
++#[test]
++fn a_listener_still_being_sent_a_screen_keyframe_does_not_make_another() {
++    let mut net = Net::new();
++    let screen = net.join_screen("a");
++    net.room.mark_screen_share_mid("a", &screen.to_string());
++    net.join("b");
++    net.run(Duration::from_secs(1));
++    net.show_av1("a", screen, 100, true);
++    net.run(Duration::from_millis(100));
++    net.room.subscribe("b").unwrap();
++    net.run(Duration::from_millis(200));
++    net.answer_offers();
++    net.run(Duration::from_millis(200));
++    net.show_av1("a", screen, 101, true);
++    net.run(Duration::from_secs(5));
++    let ssrc = net
++        .client("b")
++        .ssrc
++        .expect("the screen reaches the listener");
++    let ask = |net: &mut Net| {
++        net.client("a").keyframe_requests = 0;
++        let mut api = net.client("b").rtc.direct_api();
++        api.stream_rx(&ssrc)
++            .unwrap()
++            .request_keyframe(KeyframeRequestKind::Pli);
++        net.run(Duration::from_millis(200));
++        net.client("a").keyframe_requests
++    };
++    net.large_av1_keyframe("a", screen, 102, 300);
++    net.run(Duration::from_millis(700));
++    assert_eq!(ask(&mut net), 0);
++    // All of it has left: what the listener asks for now is asked of the publisher.
++    net.run(Duration::from_secs(5));
++    assert_eq!(ask(&mut net), 1);
++}
++
+ #[test]
+ fn an_av1_screen_starts_on_a_keyframe_without_layers() {
+     let mut net = Net::new();

@@ -1,0 +1,56 @@
+diff --git a/bench/arena/adapters/omnirtc.js b/bench/arena/adapters/omnirtc.js
+index e5c39e5..750e51f 100644
+--- a/bench/arena/adapters/omnirtc.js
++++ b/bench/arena/adapters/omnirtc.js
+@@ -6,6 +6,8 @@ export async function join({ role, id = role, server, tracks, hearTrack, hearNod
+   const mine = role === 'speaker' ? { audio: tracks.audio, video: tracks.video || null, share: tracks.screen || null } : { audio: null, video: null, share: null };
+   const url = `ws://${server.ip}:${server.port}`;
+   let connection = null;
++  // The media connection was begun with the hello, so the join it is answered with needs no other.
++  let ahead = false;
+   const heard = new Set();
+   let channel = null;
+   if (voice) {
+@@ -51,9 +53,17 @@ export async function join({ role, id = role, server, tracks, hearTrack, hearNod
+ 
+   const socket = new SignalSocket({
+     url: () => `${url}/ws?id=${id}`,
+-    onOpen: () => socket.send({ type: 'hello', ufrag: connection?.id }),
++    onOpen: () => {
++      socket.send({ type: 'hello', ufrag: connection?.id });
++      // The server reads them in order: the offer need not wait for the answer to the hello.
++      ahead = !connection;
++      if (ahead) fresh();
++    },
+     onMessage: (message) => {
+-      if (message.type === 'joined') fresh();
++      if (message.type === 'joined') {
++        if (!ahead) fresh();
++        ahead = false;
++      }
+       else if (message.type === 'resumed') connection.resync();
+       else if (message.type === 'answer' || message.type === 'offer') {
+         connection?.signal(voice?.sdp ? { ...message, sdp: voice.sdp(message.sdp) } : message);
+diff --git a/bench/arena/servers/omnirtc/src/main.rs b/bench/arena/servers/omnirtc/src/main.rs
+index 5b0f45f..660ab1f 100644
+--- a/bench/arena/servers/omnirtc/src/main.rs
++++ b/bench/arena/servers/omnirtc/src/main.rs
+@@ -185,9 +185,15 @@ async fn serve(stream: TcpStream, server: Arc<Server>, sockets: Sockets, relay:
+                 server.mark_screen(ROOM, &id, value["mid"].as_str().unwrap_or_default());
+                 Ok(())
+             }
+-            Some("offer") => server.accept_offer(ROOM, &id, sdp).await.map(|answer| {
+-                reply(json!({"type": "answer", "sdp": answer}));
+-            }),
++            Some("offer") => match server.accept_offer(ROOM, &id, sdp).await {
++                Ok(answer) => {
++                    reply(json!({"type": "answer", "sdp": answer}));
++                    // Behind the answer in the queue, so the client has that first. Waiting for
++                    // it to say 'subscribe' costs a round trip.
++                    server.subscribe(ROOM, &id).await
++                }
++                Err(error) => Err(error),
++            },
+             Some("answer") => server.accept_answer(ROOM, &id, sdp).await,
+             Some("subscribe") => server.subscribe(ROOM, &id).await,
+             _ => Ok(()),

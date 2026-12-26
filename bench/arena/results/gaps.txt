@@ -1,0 +1,237 @@
+omnirtc: ahead 49, level 446, behind 199 (against the best rival in each cell)
+  the old contest's measures and conditions: ahead 24, level 132, behind 59
+  what was added: ahead 25, level 314, behind 140
+  behind in every round (the two ranges do not overlap): 146 of 199, marked *
+
+audio_delay_ms
+  down 300kbit                 ours 348.8    best 120.9    mediasoup
+* down step                    ours 427.5    best 224.6    jitsi
+  down 300kbit-loss10          ours 413      best 246.1    mediasoup
+* down burst                   ours 243.1    best 99.2     janus
+* down loss30                  ours 235.7    best 99.1     jitsi
+* up burst                     ours 238.2    best 111      mediasoup
+  down 1mbit                   ours 322      best 252      jitsi
+* down loss20                  ours 154.6    best 91.1     janus
+* up step                      ours 231.3    best 181.4    jitsi
+* up 1mbit                     ours 189.1    best 147.4    mediasoup
+  up loss20                    ours 176.9    best 135.6    janus
+* up loss10                    ours 159.6    best 118.6    janus
+* down room-3talkers-loss10    ours 144.233  best 103.789  jitsi
+* up loss30                    ours 166.5    best 130.8    jitsi
+* down loss5                   ours 143.9    best 112.5    jitsi
+* up rtt200-loss5              ours 225.4    best 195.6    mediasoup
+* down loss10                  ours 136.2    best 107.7    jitsi
+* down rtt200-loss5            ours 215      best 193.2    janus
+* down 80kbit                  ours 459.5    best 438.2    mediasoup
+  down duplex-loss10-1mbit     ours 279.5    best 258.4    jitsi
+
+audio_heard_pct
+* up loss30                    ours 98.84    best 99.861   mediasoup
+
+camera_psnr_db
+* up 80kbit                    ours 0        best 26.891   janus
+* down speech-loss20           ours 30.171   best 34.916   livekit
+* down duplex-loss10-1mbit     ours 30.097   best 34.823   livekit
+* down loss30                  ours 30.081   best 34.779   janus
+* down loss20                  ours 30.279   best 34.83    livekit
+* down burst                   ours 30.57    best 34.923   livekit
+* down step                    ours 30.516   best 34.794   janus
+* down 300kbit                 ours 30.176   best 34.341   janus
+* up speech-80kbit             ours 25.17    best 28.165   janus
+* up 1mbit                     ours 30.045   best 32.9     jitsi
+  down 300kbit-loss10          ours 30.182   best 32.965   janus
+* down 1mbit                   ours 30.563   best 33.332   jitsi
+* up jitter                    ours 29.873   best 32.098   livekit
+* up duplex-loss10-1mbit       ours 30.255   best 32.251   jitsi
+* up step                      ours 29.784   best 31.562   jitsi
+* up 300kbit                   ours 28.684   best 30.388   jitsi
+* up 300kbit-loss10            ours 28.571   best 30.08    jitsi
+* up loss30                    ours 28.313   best 29.363   livekit
+
+camera_ssim
+  up 80kbit                    ours 0        best 0.529    janus
+* up speech-80kbit             ours 0.512    best 0.681    janus
+* down loss30                  ours 0.801    best 0.959    livekit
+* down duplex-loss10-1mbit     ours 0.801    best 0.956    janus
+* down loss20                  ours 0.804    best 0.957    livekit
+* down speech-loss20           ours 0.805    best 0.957    livekit
+* up 1mbit                     ours 0.793    best 0.936    jitsi
+* down 300kbit                 ours 0.8      best 0.94     janus
+* down step                    ours 0.832    best 0.956    janus
+* down burst                   ours 0.844    best 0.954    livekit
+  down 300kbit-loss10          ours 0.791    best 0.901    janus
+* up jitter                    ours 0.787    best 0.893    livekit
+* down 1mbit                   ours 0.823    best 0.929    janus
+* up 300kbit                   ours 0.728    best 0.829    jitsi
+* up duplex-loss10-1mbit       ours 0.822    best 0.92     jitsi
+* up step                      ours 0.794    best 0.883    jitsi
+* up 300kbit-loss10            ours 0.724    best 0.801    jitsi
+  up loss30                    ours 0.703    best 0.769    livekit
+* down speech-burst            ours 0.899    best 0.955    livekit
+  up loss20                    ours 0.804    best 0.841    janus
+* down rtt200-loss5            ours 0.946    best 0.972    mediasoup
+  up noudp                     ours 0.943    best 0.967    mediasoup
+* down speech-clean            ours 0.948    best 0.971    mediasoup
+* up speech-clean              ours 0.949    best 0.972    mediasoup
+  up speech-loss20             ours 0.803    best 0.826    jitsi
+* down outage5                 ours 0.948    best 0.971    mediasoup
+* down room-6listeners         ours 0.952    best 0.973    mediasoup
+* up loss5                     ours 0.947    best 0.968    mediasoup
+* up outage5                   ours 0.952    best 0.972    mediasoup
+  down newaddress              ours 0.946    best 0.966    jitsi
+
+join_audio_s
+* down 80kbit                  ours 2.336    best 0.818    janus
+  up loss20                    ours 1.716    best 0.621    livekit
+* up 80kbit                    ours 1.831    best 1.094    mediasoup
+  down loss20                  ours 1.219    best 0.66     mediasoup
+  down 300kbit-loss10          ours 1.039    best 0.616    livekit
+* down 300kbit                 ours 0.809    best 0.404    livekit
+* down rtt200-loss5            ours 1.657    best 1.285    livekit
+* down room-3talkers-loss10    ours 0.824    best 0.479    mediasoup
+* up loss10                    ours 0.756    best 0.455    livekit
+  up loss30                    ours 1.204    best 0.918    livekit
+* up 300kbit                   ours 0.963    best 0.683    livekit
+* up rtt200-loss5              ours 1.782    best 1.503    livekit
+  down duplex-loss10-1mbit     ours 0.829    best 0.562    livekit
+  up 300kbit-loss10            ours 0.831    best 0.587    livekit
+  down loss5                   ours 0.693    best 0.452    mediasoup
+  up jitter                    ours 0.97     best 0.759    livekit
+
+join_video_s
+  up 80kbit                    ours 99       best 7.962    janus
+  up 300kbit-loss10            ours 2.198    best 1.334    janus
+  down loss10                  ours 1.066    best 0.463    livekit
+* down room-3talkers-loss10    ours 0.987    best 0.525    mediasoup
+  up speech-loss20             ours 1.233    best 0.784    mediasoup
+  down loss20                  ours 1.35     best 0.921    mediasoup
+  down jitter                  ours 1.485    best 1.106    janus
+  up duplex-loss10-1mbit       ours 1.347    best 0.98     janus
+* down 300kbit                 ours 0.781    best 0.467    livekit
+* down rtt200-loss5            ours 1.635    best 1.339    livekit
+* up loss10                    ours 0.756    best 0.504    livekit
+  down loss5                   ours 0.762    best 0.561    mediasoup
+
+longest_gap_s
+* up newaddress                ours 1.76     best 1.64     livekit
+
+overhead_pct
+* down 80kbit                  ours 101.322  best 63.204   mediasoup
+* down jitter                  ours 42.069   best 18.544   livekit
+  down speech-80kbit           ours 62.293   best 39.846   livekit
+* down room-3talkers           ours 21.439   best 12.507   mediasoup
+* down noudp                   ours 17.592   best 11.022   mediasoup
+
+recovery_audio_s
+* up newaddress                ours 1.859    best 0.752    jitsi
+
+recovery_video_s
+* up outage5                   ours 0.388    best 0.144    jitsi
+
+screen_fps
+* down step                    ours 1.667    best 5        jitsi
+* up 300kbit                   ours 2.633    best 5.033    jitsi
+  down loss30                  ours 1.467    best 3.833    jitsi
+* up loss30                    ours 1.333    best 3.7      jitsi
+* up 300kbit-loss10            ours 2.633    best 4.933    jitsi
+* up step                      ours 2.822    best 5        jitsi
+* up speech-loss20             ours 2.6      best 4.567    jitsi
+* up speech-burst              ours 3        best 4.833    jitsi
+  up loss20                    ours 3.067    best 4.8      jitsi
+* up burst                     ours 3.367    best 4.867    jitsi
+* down speech-burst            ours 3.867    best 4.8      jitsi
+* down burst                   ours 3.9      best 4.767    jitsi
+* up jitter                    ours 4.167    best 5        jitsi
+  down speech-loss20           ours 3.733    best 4.567    livekit
+  down loss20                  ours 3.9      best 4.7      livekit
+* up duplex-loss10-1mbit       ours 4.267    best 4.967    jitsi
+* up outage5                   ours 3.725    best 4.35     livekit
+  down room-3talkers-loss10    ours 4.433    best 5        janus
+
+screen_frozen_pct
+* down step                    ours 58.667   best 0        jitsi   ours 1280x720@1.7  theirs 1280x720@5
+* up loss30                    ours 37.107   best 3.37     jitsi   ours 1280x720@1.3  theirs 1280x720@3.7
+  down loss30                  ours 34.44    best 2.48     jitsi   ours 1280x720@1.5  theirs 1280x720@3.8
+* up speech-loss20             ours 13.907   best 0        jitsi   ours 1280x720@2.6  theirs 1280x720@4.6
+* down speech-burst            ours 12.72    best 0        jitsi   ours 1280x720@3.9  theirs 1280x720@4.8
+* down burst                   ours 11.693   best 0        jitsi   ours 1280x720@3.9  theirs 1280x720@4.8
+* up step                      ours 10.58    best 0        jitsi   ours 1280x720@2.8  theirs 1280x720@5
+  up loss20                    ours 8.903    best 0        jitsi   ours 1280x720@3.1  theirs 1280x720@4.8
+* up speech-burst              ours 8.493    best 0        jitsi   ours 1280x720@3  theirs 1280x720@4.8
+  up burst                     ours 6.893    best 0        jitsi   ours 1280x720@3.4  theirs 1280x720@4.9
+  up 300kbit-loss10            ours 5.99     best 0        jitsi   ours 1280x720@2.6  theirs 1280x720@4.9
+  down speech-loss20           ours 6.05     best 0.153    jitsi   ours 1280x720@3.7  theirs 1280x720@4.4
+* up 300kbit                   ours 3.863    best 0        jitsi   ours 1280x720@2.6  theirs 1280x720@5
+
+server_cpu_per_listener_pct
+  down room-3talkers-loss10    ours 2.967    best 2.233    mediasoup
+
+speech_delay_ms
+* down speech-burst            ours 224      best 75       jitsi
+* up speech-burst              ours 210      best 71       mediasoup
+  up speech-loss20             ours 131      best 88       janus
+* down speech-loss20           ours 114      best 73       janus
+
+video_delay_ms
+* up loss30                    ours 1920.733 best 188.3    livekit
+  up speech-80kbit             ours 2731.4   best 1365.083 janus
+  up 80kbit                    ours 3004.633 best 2236.233 janus
+  up 300kbit-loss10            ours 461.667  best 103.967  jitsi
+* up jitter                    ours 231.833  best 127.4    jitsi
+* up 300kbit                   ours 136.167  best 67.1     jitsi
+* down loss30                  ours 122.567  best 69.3     jitsi
+* down 1mbit                   ours 116.167  best 64.133   jitsi
+* up loss20                    ours 134.867  best 91.5     livekit
+* up speech-loss20             ours 131.333  best 99.833   livekit
+  down duplex-loss10-1mbit     ours 92.5     best 61.5     jitsi
+
+video_fps
+* down step                    ours 11.111   best 29.222   jitsi
+* up 1mbit                     ours 13.833   best 29.967   jitsi
+* up 300kbit                   ours 15       best 29.433   jitsi
+* up duplex-loss10-1mbit       ours 13.9     best 28.333   mediasoup
+* up jitter                    ours 14.9     best 28.4     mediasoup
+* up step                      ours 16.022   best 28.644   jitsi
+* down speech-burst            ours 14.667   best 27.233   jitsi
+* up 300kbit-loss10            ours 14.7     best 26.833   jitsi
+* down 1mbit                   ours 15.7     best 27.367   jitsi
+* down loss20                  ours 11.5     best 22.6     jitsi
+* up rtt200-loss5              ours 15.833   best 26.533   jitsi
+* down speech-loss20           ours 11.433   best 22.133   jitsi
+* down duplex-loss10-1mbit     ours 13.433   best 23.533   jitsi
+* down burst                   ours 16.8     best 26.9     jitsi
+* up speech-loss20             ours 12.667   best 22.3     jitsi
+* up loss20                    ours 12.4     best 21.4     mediasoup
+* up loss10                    ours 18.533   best 27.5     jitsi
+* down rtt200-loss5            ours 17.8     best 26       jitsi
+* up loss5                     ours 21.333   best 29.233   mediasoup
+* down loss10                  ours 20       best 27.633   mediasoup
+  up burst                     ours 16.767   best 24.233   jitsi
+* down jitter                  ours 22.6     best 29.967   janus
+* up loss30                    ours 11.3     best 18.633   jitsi
+* down room-3talkers-loss10    ours 19.867   best 26.533   jitsi
+  down loss30                  ours 7.367    best 13.9     jitsi
+* up outage5                   ours 19.425   best 25.75    mediasoup
+* down loss5                   ours 21.567   best 27.6     janus
+* down speech-clean            ours 23.967   best 29.967   mediasoup
+* down clean                   ours 23.967   best 29.967   janus
+* down noudp                   ours 23.967   best 29.967   mediasoup
+* up clean                     ours 24       best 30       mediasoup
+* up noudp                     ours 23.967   best 29.967   janus
+* down room-6listeners         ours 24       best 29.967   mediasoup
+* down room-3talkers           ours 24       best 29.967   janus
+* up speech-clean              ours 24       best 29.967   janus
+* up speech-burst              ours 18.7     best 24.167   jitsi
+* down outage5                 ours 20.95    best 26       mediasoup
+* up newaddress                ours 23.233   best 27.7     mediasoup
+* down newaddress              ours 23.567   best 27.867   mediasoup
+
+video_frozen_pct
+  down loss30                  ours 31.513   best 12.27    mediasoup   ours 160x90@7.4  theirs 160x90@11.2
+* down step                    ours 17.353   best 0        jitsi   ours 640x360@11.1  theirs 640x360@29.2
+  down speech-burst            ours 14.953   best 0.133    livekit   ours 640x360@14.7  theirs 640x360@18
+  up burst                     ours 10.95    best 0.367    jitsi   ours 640x360@16.8  theirs 640x360@24.2
+  down 300kbit-loss10          ours 39.497   best 33.617   livekit   ours 160x90@5.8  theirs 320x180@3.7
+* down speech-loss20           ours 5.73     best 0        jitsi   ours 160x90@11.4  theirs 640x360@22.1
+* down burst                   ours 4.837    best 0        jitsi   ours 640x360@16.8  theirs 640x360@26.9
+  down room-3talkers-loss10    ours 4.353    best 0        livekit   ours 640x360@19.9  theirs 640x360@14.4

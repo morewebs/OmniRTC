@@ -3,21 +3,31 @@
 
 const PING_MS = 4000;
 const SILENT_MS = 12_000;
+// The first reply may carry the whole state, so it gets longer.
+const FIRST_SILENT_MS = 25_000;
+// A dead network gives no error by itself while a socket is opening.
+const OPEN_WITHIN_MS = 8_000;
+// The longest wait between attempts, before jitter: how late a returned network can be noticed.
+const RETRY_AT_MOST_MS = 4_000;
 
 export class SignalSocket {
   /**
    * @param {object} options
    * @param {() => string} options.url
+   * @param {() => (void|Promise<void>)} [options.prepare]  work to finish before opening, such as
+   *   renewing a login; without a promise the socket opens at once
    * @param {(socket: WebSocket) => (void|Promise<void>)} options.onOpen
    * @param {(message: object) => void} options.onMessage
    * @param {() => void} options.onLost  called once per lost connection, before retrying
    */
-  constructor({ url, onOpen, onMessage, onLost, WebSocket = globalThis.WebSocket, ping = () => ({ type: 'ping', ts: Date.now() }) }) {
-    Object.assign(this, { url, onOpen, onMessage, onLost, WebSocket, ping });
+  constructor({ url, prepare, onOpen, onMessage, onLost, WebSocket = globalThis.WebSocket, ping = () => ({ type: 'ping', ts: Date.now() }) }) {
+    Object.assign(this, { url, prepare, onOpen, onMessage, onLost, WebSocket, ping });
     this.socket = null;
     this.attempt = 0;
     this.stopped = false;
     this.heardAt = 0;
+    /** When the server was last heard from; unlike `heardAt`, never moved by an attempt. */
+    this.receivedAt = 0;
   }
 
   get open() {
@@ -31,13 +41,32 @@ export class SignalSocket {
   }
 
   connect() {
-    if (this.stopped || this.socket) return;
+    if (this.stopped || this.socket || this.preparing) return;
     clearTimeout(this.retry);
+    const work = this.prepare?.();
+    if (!work) {
+      this.openSocket();
+      return;
+    }
+    this.preparing = true;
+    work.catch(() => {}).then(() => {
+      this.preparing = false;
+      if (!this.stopped) this.openSocket();
+    });
+  }
+
+  openSocket() {
     const socket = new this.WebSocket(this.url());
     this.socket = socket;
     this.heardAt = Date.now();
+    this.isSettled = false;
+    this.opening = setTimeout(() => {
+      if (this.socket === socket && socket.readyState !== 1) this.drop();
+    }, OPEN_WITHIN_MS);
     socket.onopen = () => {
       if (this.socket !== socket) return;
+      clearTimeout(this.opening);
+      this.heardAt = this.receivedAt = Date.now();
       this.pinger = setInterval(() => this.check(), PING_MS);
       this.onOpen(socket);
     };
@@ -49,7 +78,7 @@ export class SignalSocket {
       } catch {
         return;
       }
-      this.heardAt = Date.now();
+      this.heardAt = this.receivedAt = Date.now();
       this.onMessage(message);
     };
     socket.onclose = () => this.lost(socket);
@@ -58,6 +87,7 @@ export class SignalSocket {
 
   /** The server accepted us: the next loss starts again from the quickest retry. */
   settled() {
+    this.isSettled = true;
     this.attempt = 0;
   }
 
@@ -65,10 +95,12 @@ export class SignalSocket {
     if (this.socket !== socket) return;
     this.socket = null;
     clearInterval(this.pinger);
+    clearTimeout(this.opening);
     clearTimeout(this.probing);
+    this.probing = null;
     if (this.stopped) return;
     this.onLost();
-    const delay = this.attempt ? Math.min(8000, 500 * 2 ** (this.attempt - 1)) * (0.7 + Math.random() * 0.6) : 100;
+    const delay = this.attempt ? Math.min(RETRY_AT_MOST_MS, 500 * 2 ** (this.attempt - 1)) * (0.7 + Math.random() * 0.6) : 100;
     this.attempt += 1;
     this.retry = setTimeout(() => this.connect(), delay);
   }
@@ -82,7 +114,7 @@ export class SignalSocket {
 
   check() {
     if (!this.open) return;
-    if (Date.now() - this.heardAt > SILENT_MS) this.drop();
+    if (Date.now() - this.heardAt > (this.isSettled ? SILENT_MS : FIRST_SILENT_MS)) this.drop();
     else this.send(this.ping());
   }
 
@@ -94,12 +126,14 @@ export class SignalSocket {
       this.connect();
       return;
     }
+    // An attempt under way is left alone: probes repeat for as long as media is silent, and
+    // cutting it short would end every handshake slower than the gap between them.
     if (!this.open || this.probing) return;
     const asked = Date.now();
     this.send(this.ping());
     this.probing = setTimeout(() => {
       this.probing = null;
-      if (this.heardAt < asked) this.drop();
+      if (this.heardAt <= asked) this.drop();
     }, patienceMs);
   }
 
@@ -107,6 +141,7 @@ export class SignalSocket {
     this.stopped = true;
     clearInterval(this.pinger);
     clearTimeout(this.retry);
+    clearTimeout(this.opening);
     clearTimeout(this.probing);
     this.socket?.close();
     this.socket = null;

@@ -109,6 +109,10 @@ const NUDGE_CARRIED = 2; // it has carried this many times the estimate, for a w
 const NUDGE_CARRIED_MS = 2000;
 const NUDGE_RTT_MS = 30; // this much over the best round trip, and something waits on the way
 const NUDGE_LOSS = 0.02;
+// An uplink whose estimate has held this much has shown itself wide, and a queue stands on it
+// only if not one round trip in this long was short: see `UplinkGate`.
+const WIDE_BPS = 600_000;
+const STANDING_MS = 5000;
 
 /** The browser's encodings given our settings by rid; a single one is the large one. */
 function tune(encodings, wanted, layered) {
@@ -205,6 +209,7 @@ export class MediaConnection {
     this.bothSince = 0; // when both were last taken back
     this.nudged = { steps: 0, at: 0, wait: NUDGE_WAIT_MS, from: 0, rtt: Infinity, tries: 0, since: 0, quick: 0 };
     this.carried = { most: 0, least: Infinity, at: 0 }; // the uplink's estimate, as it held
+    this.roundTrips = []; // the latest, with when each was read
     this.reportedAt = Date.now();
   }
 
@@ -497,6 +502,7 @@ export class MediaConnection {
     this.bothSince = 0;
     Object.assign(this.nudged, { rtt: Infinity, tries: 0 });
     this.carried = { most: 0, least: Infinity, at: 0 };
+    this.roundTrips = [];
     // While joining there is nothing to restart, and nothing to save up for later.
     if (!this.negotiated) return;
     // Events come in pairs ('online', then 'change'): one restart answers both.
@@ -566,9 +572,13 @@ export class MediaConnection {
     this.watchVideo(inbound, now);
     if (MediaConnection.canForget) this.watchHeld(inbound, now);
     const sending = { camera: !!this.videoTx?.sender.track, screen: !!this.shareTx?.sender.track };
-    const calm = (pair?.currentRoundTripTime || 0) * 1000 <= this.nudged.rtt + NUDGE_RTT_MS;
+    const rtt = (pair?.currentRoundTripTime || 0) * 1000;
+    const calm = rtt <= this.nudged.rtt + NUDGE_RTT_MS;
+    this.roundTrips = [...this.roundTrips.filter(([at]) => now - at < STANDING_MS), [now, rtt]];
+    const standing = this.roundTrips.every(([, each]) => each > this.nudged.rtt + NUDGE_RTT_MS);
+    const wide = this.carried.most >= WIDE_BPS && !standing && !(lost > NUDGE_LOSS);
     const hadCamera = this.uplink.camera;
-    if (this.uplink.update(pair?.availableOutgoingBitrate, now, sending, this.queue.capped, calm)) {
+    if (this.uplink.update(pair?.availableOutgoingBitrate, now, sending, this.queue.capped, calm, wide)) {
       // Video taken back is measured anew: what was tried before it stopped does not put it off.
       if (this.uplink.camera && !hadCamera) Object.assign(this.nudged, { at: now + NUDGE_FALLEN_WAIT_MS, since: now, from: 0, tries: 0, wait: NUDGE_WAIT_MS, quick: now + NUDGE_QUICK_MS });
       this.log('uplink', { camera: this.uplink.camera, screen: this.uplink.screen });

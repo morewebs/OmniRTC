@@ -542,6 +542,73 @@ test('the connection stops sending camera and screen when the browser estimates 
   assert.notEqual(media.shareTx.sender.getParameters().encodings[0].active, false);
 });
 
+test('a wide uplink whose estimate only falls keeps its video, until something waits or is lost on it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const sender = () => {
+    const parameters = { encodings: [{}] };
+    return { getParameters: () => parameters, setParameters: async () => {}, track: {} };
+  };
+  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: class {} });
+  media.firstAnswer = 'x';
+  media.enqueue = () => Promise.resolve();
+  [media.audioTx, media.videoTx, media.shareTx] = [{ sender: sender() }, { sender: sender() }, { sender: sender() }];
+  let bytes = 0;
+  let pair = { availableOutgoingBitrate: 2_000_000, currentRoundTripTime: 0.04 };
+  let report = null;
+  media.pc.getStats = async () => new Map([
+    ['t', { type: 'transport', selectedCandidatePairId: 'p', bytesReceived: (bytes += 100) }],
+    ['p', { id: 'p', type: 'candidate-pair', ...pair }],
+    ...(report ? [['r', report]] : []),
+  ]);
+  const run = async (seconds, each = () => {}) => {
+    for (let i = 0; i < seconds * 10; i += 1) {
+      t.mock.timers.tick(100);
+      each(i);
+      await media.poll();
+    }
+  };
+  const camera = () => media.videoTx.sender.getParameters().encodings[0].active;
+  await run(10);
+  // The estimate falls, and now and then a round trip is long: delay that jumps.
+  await run(20, (i) => (pair = { availableOutgoingBitrate: 90_000, currentRoundTripTime: i % 40 < 25 ? 0.15 : 0.04 }));
+  assert.notEqual(camera(), false);
+  // Loss with it: now the estimate is believed.
+  report = { type: 'remote-inbound-rtp', kind: 'video', fractionLost: 0.1, timestamp: Date.now() + 60_000 };
+  await run(4);
+  assert.equal(camera(), false);
+});
+
+test('a wide uplink on which a queue stands gives up its video', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const sender = () => {
+    const parameters = { encodings: [{}] };
+    return { getParameters: () => parameters, setParameters: async () => {}, track: {} };
+  };
+  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: class {} });
+  media.firstAnswer = 'x';
+  media.enqueue = () => Promise.resolve();
+  [media.audioTx, media.videoTx, media.shareTx] = [{ sender: sender() }, { sender: sender() }, { sender: sender() }];
+  let bytes = 0;
+  let pair = { availableOutgoingBitrate: 2_000_000, currentRoundTripTime: 0.04 };
+  media.pc.getStats = async () => new Map([
+    ['t', { type: 'transport', selectedCandidatePairId: 'p', bytesReceived: (bytes += 100) }],
+    ['p', { id: 'p', type: 'candidate-pair', ...pair }],
+  ]);
+  for (let i = 0; i < 100; i += 1) {
+    t.mock.timers.tick(100);
+    await media.poll();
+  }
+  pair = { availableOutgoingBitrate: 90_000, currentRoundTripTime: 0.15 };
+  let off = 0;
+  for (let i = 0; i < 100 && !off; i += 1) {
+    t.mock.timers.tick(100);
+    await media.poll();
+    if (media.videoTx.sender.getParameters().encodings[0].active === false) off = i / 10;
+  }
+  // Seen to stand after five seconds, then the gate's own two.
+  assert.ok(off > 5 && off < 8, String(off));
+});
+
 /** Seconds the camera stays off after three seconds at `low`. The estimate grows only while the
  * camera is sent: a shared screen standing still does not move it. */
 function offAfterDip(low, sending) {

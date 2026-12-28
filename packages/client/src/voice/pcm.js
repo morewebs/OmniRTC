@@ -29,6 +29,7 @@ export class Player {
     this.history = new Float32Array(2400);
     this.concealed = 0; // samples made up in a row
     this.lag = 0;
+    this.step = 0; // how far a repeated cycle starts from where the sound was
     this.tail = null;
   }
 
@@ -44,31 +45,45 @@ export class Player {
 
   /** Repeat the last cycle, fading to silence over 40-100 ms. */
   conceal(length) {
-    if (!this.concealed) {
-      this.lag = period(this.history);
-      this.cycle = this.history.slice(-this.lag);
-    }
+    if (!this.concealed) this.loop();
     const out = new Float32Array(length);
-    for (let i = 0; i < length; i++) {
-      const at = this.concealed + i;
-      const gain = Math.max(0, 1 - Math.max(0, at - 1920) / 2880);
-      out[i] = this.cycle[at % this.lag] * gain;
-    }
+    for (let i = 0; i < length; i++) out[i] = this.made(this.concealed + i);
     this.concealed += length;
     // What would have come next, to blend into the real sound when it returns.
     this.tail = new Float32Array(FADE);
-    const gain = Math.max(0, 1 - Math.max(0, this.concealed - 1920) / 2880);
-    for (let i = 0; i < FADE; i++) this.tail[i] = this.cycle[(this.concealed + i) % this.lag] * gain;
+    for (let i = 0; i < FADE; i++) this.tail[i] = this.made(this.concealed + i);
     return this.keep(out);
   }
 
+  /** Take the last cycle and bend its end to meet its start, so that repeating it does not tick. */
+  loop() {
+    const h = this.history;
+    this.lag = period(h);
+    this.cycle = h.slice(-this.lag);
+    this.step = h[h.length - 1] - h[h.length - this.lag - 1];
+    const bend = this.lag >> 2;
+    for (let i = 1; i <= bend; i++) this.cycle[this.lag - bend - 1 + i] -= (this.step * i) / bend;
+  }
+
+  /** Sample number `at` of the made-up sound. */
+  made(at) {
+    const gain = Math.max(0, 1 - Math.max(0, at - 1920) / 2880);
+    return (this.cycle[at % this.lag] + this.step * Math.max(0, 1 - at / FADE)) * gain;
+  }
+
+  /** Sound is about to be skipped: fade from where it was heading into what comes next. */
+  jump() {
+    if (!this.concealed) this.conceal(0);
+  }
+
   play(x, stretch = 0) {
-    if (this.concealed && this.tail) {
+    if (this.tail) {
       for (let i = 0; i < Math.min(FADE, x.length); i++) {
         const w = i / FADE;
         x[i] = x[i] * w + this.tail[i] * (1 - w);
       }
       this.concealed = 0;
+      this.tail = null;
     }
     return this.keep(stretch < 0 ? shorten(x) : x);
   }

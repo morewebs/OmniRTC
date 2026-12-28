@@ -59,7 +59,10 @@ impl Room {
             return Vec::new();
         }
         let all = sender.wants;
-        let listeners = self.members.iter().filter(|(id, m)| *id != from && (all || m.wants));
+        let listeners = self
+            .members
+            .iter()
+            .filter(|(id, m)| *id != from && (all || m.wants));
         listeners.map(|(id, _)| id.clone()).collect()
     }
 }

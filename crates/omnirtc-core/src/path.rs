@@ -59,7 +59,11 @@ pub fn parse_binding_request(data: &[u8]) -> Option<BindingRequest<'_>> {
         at += 4 + length.next_multiple_of(4);
     }
     let (local_ufrag, remote_ufrag) = names?;
-    Some(BindingRequest { local_ufrag, remote_ufrag, use_candidate })
+    Some(BindingRequest {
+        local_ufrag,
+        remote_ufrag,
+        use_candidate,
+    })
 }
 
 /// Whether a datagram we are about to send is a successful answer to a connectivity check.
@@ -72,22 +76,34 @@ pub fn is_binding_success(data: &[u8]) -> bool {
 pub struct PathTracker<A> {
     current: Option<A>,
     nominated: bool,
+    restarted: bool,
 }
 
 impl<A> Default for PathTracker<A> {
     fn default() -> Self {
-        PathTracker { current: None, nominated: false }
+        PathTracker {
+            current: None,
+            nominated: false,
+            restarted: false,
+        }
     }
 }
 
 impl<A: Copy + PartialEq> PathTracker<A> {
     /// A verified check arrived over `path`. A path the peer has not chosen only counts while
-    /// there is nothing better.
-    pub fn verified(&mut self, path: A, use_candidate: bool) {
-        if use_candidate || !self.nominated {
+    /// there is nothing better; `alive` says that the current one still carries traffic.
+    pub fn verified(&mut self, path: A, use_candidate: bool, alive: bool) {
+        if use_candidate || !self.nominated || (self.restarted && !alive) {
             self.current = Some(path);
             self.nominated |= use_candidate;
+            self.restarted = false;
         }
+    }
+
+    /// The peer started over, so what it chose before is likely gone: take the first path that
+    /// checks out instead of waiting another round trip to be told.
+    pub fn restarted(&mut self) {
+        self.restarted = true;
     }
 
     pub fn current(&self) -> Option<A> {
@@ -120,8 +136,19 @@ mod tests {
     fn reads_both_fragments_and_the_nomination() {
         let message = request("serv:clnt2", true);
         let parsed = parse_binding_request(&message).unwrap();
-        assert_eq!(parsed, BindingRequest { local_ufrag: "serv", remote_ufrag: "clnt2", use_candidate: true });
-        assert!(!parse_binding_request(&request("a:b", false)).unwrap().use_candidate);
+        assert_eq!(
+            parsed,
+            BindingRequest {
+                local_ufrag: "serv",
+                remote_ufrag: "clnt2",
+                use_candidate: true
+            }
+        );
+        assert!(
+            !parse_binding_request(&request("a:b", false))
+                .unwrap()
+                .use_candidate
+        );
         assert!(parse_binding_request(&KEEPALIVE).is_none());
         assert!(!is_binding_success(&message));
     }
@@ -129,11 +156,18 @@ mod tests {
     #[test]
     fn follows_the_chosen_path_only() {
         let mut path = PathTracker::default();
-        path.verified(1, false);
-        path.verified(2, true);
-        path.verified(1, false);
+        path.verified(1, false, false);
+        path.verified(2, true, true);
+        path.verified(1, false, false);
         assert_eq!(path.current(), Some(2));
-        path.verified(3, true);
+        path.verified(3, true, true);
         assert_eq!(path.current(), Some(3));
+        path.restarted();
+        // Starting over by mistake does not cost a path that works.
+        path.verified(9, false, true);
+        assert_eq!(path.current(), Some(3));
+        path.verified(4, false, false);
+        path.verified(5, false, false);
+        assert_eq!(path.current(), Some(4));
     }
 }

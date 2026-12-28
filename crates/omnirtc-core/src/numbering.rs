@@ -28,11 +28,29 @@ impl Numbering {
 
     /// The outgoing number, or `None` for a packet older than the last restart.
     pub fn map(&mut self, input: u64) -> Option<u64> {
-        let (_, offset) = *self.segments.iter().rev().find(|(from, _)| *from <= input)?;
+        let (_, offset) = *self
+            .segments
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= input)?;
         let out = (input as i64 + offset) as u64;
         self.highest_in = self.highest_in.max(input);
         self.highest_out = Some(self.highest_out.map_or(out, |high| high.max(out)));
         Some(out)
+    }
+
+    /// Keep the next `count` outgoing numbers for packets of our own, after everything mapped so
+    /// far. Returns the first.
+    pub fn reserve(&mut self, count: u64) -> Option<u64> {
+        let &(_, offset) = self.segments.back()?;
+        let first = self.highest_out? + 1;
+        self.highest_out = Some(first + count - 1);
+        self.segments
+            .push_back((self.highest_in + 1, offset + count as i64));
+        if self.segments.len() > SEGMENTS {
+            self.segments.pop_front();
+        }
+        Some(first)
     }
 
     /// Leave `input` out and close the gap. `false` if a slot was already kept for it (it is
@@ -94,6 +112,19 @@ mod tests {
         assert_eq!(n.map(13), Some(FIRST + 2));
         n.resync(900_000);
         assert_eq!(n.map(900_000), Some(FIRST + 4));
+    }
+
+    #[test]
+    fn reserved_numbers_are_skipped_and_late_packets_keep_their_slots() {
+        let mut n = Numbering::default();
+        n.resync(10);
+        n.map(10);
+        n.map(12);
+        assert_eq!(n.reserve(2), Some(FIRST + 3));
+        assert_eq!(n.map(13), Some(FIRST + 5));
+        assert_eq!(n.map(11), Some(FIRST + 1));
+        assert!(n.skip(14));
+        assert_eq!(n.map(15), Some(FIRST + 6));
     }
 
     #[test]

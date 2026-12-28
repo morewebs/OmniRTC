@@ -47,11 +47,11 @@ export class UplinkGate {
    * `capped` says that the camera is held to little (see `SendQueue`).
    * `estimate` is in bit/s; `undefined` where the browser gives none. `sending` says which of
    * camera and screen there is a track for. `calm` says that no queue stands on the path.
-   * `wide` says that the uplink has carried far more, and nothing now waits or is lost on it:
-   * then a short estimate alone, as delay that only jumps makes it, takes nothing away.
+   * `clear` says that nothing waits or is lost on the uplink: then a short estimate alone, as
+   * delay that only jumps makes it, takes nothing away. Video that crowds a link does both.
    * True if what may be sent changed.
    */
-  update(estimate, now, sending = { camera: true, screen: true }, capped = false, calm = true, wide = false) {
+  update(estimate, now, sending = { camera: true, screen: true }, capped = false, calm = true, clear = false) {
     const needs = capped ? [CAPPED_CAMERA_NEEDS, NEEDS[1]] : NEEDS;
     if (estimate === undefined) return false;
     // Only what there is to send is given up: stopping and trying what is not there shows
@@ -60,7 +60,7 @@ export class UplinkGate {
     if (this.level > most) return this.to(most, now, false);
     const next = this.level < most ? needs[this.level] : undefined;
     // An estimate that is still climbing has not shown what the link carries.
-    if (next === undefined || estimate >= next || wide) this.short = 0;
+    if (next === undefined || estimate >= next || clear) this.short = 0;
     else if (!this.short || estimate > this.best * CLIMB) [this.short, this.best] = [now, estimate];
     this.ample = this.level > 0 && estimate >= needs[this.level - 1] * ROOM ? this.ample || now : 0;
     if (this.short && now - this.short >= SHORT_MS) {

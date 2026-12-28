@@ -542,7 +542,7 @@ test('the connection stops sending camera and screen when the browser estimates 
   assert.notEqual(media.shareTx.sender.getParameters().encodings[0].active, false);
 });
 
-test('a wide uplink whose estimate only falls keeps its video, until something waits or is lost on it', async (t) => {
+test('an uplink whose estimate only falls keeps its video, until something waits or is lost on it', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const sender = () => {
     const parameters = { encodings: [{}] };
@@ -578,7 +578,7 @@ test('a wide uplink whose estimate only falls keeps its video, until something w
   assert.equal(camera(), false);
 });
 
-test('a wide uplink on which a queue stands gives up its video', async (t) => {
+test('an uplink on which a queue stands gives up its video', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const sender = () => {
     const parameters = { encodings: [{}] };
@@ -607,6 +607,31 @@ test('a wide uplink on which a queue stands gives up its video', async (t) => {
   }
   // Seen to stand after five seconds, then the gate's own two.
   assert.ok(off > 5 && off < 8, String(off));
+});
+
+test('delay that jumps from the start of a call does not take its video', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const sender = () => {
+    const parameters = { encodings: [{}] };
+    return { getParameters: () => parameters, setParameters: async () => {}, track: {} };
+  };
+  const media = new MediaConnection({ iceServers: [], send: () => true, onChange: () => {}, onFailed: () => {}, PeerConnection: class {} });
+  media.firstAnswer = 'x';
+  media.enqueue = () => Promise.resolve();
+  [media.audioTx, media.videoTx, media.shareTx] = [{ sender: sender() }, { sender: sender() }, { sender: sender() }];
+  let bytes = 0;
+  // The first round trip is read before any media, and the estimate has fallen within a second.
+  let pair = { availableOutgoingBitrate: 300_000, currentRoundTripTime: 0.036 };
+  media.pc.getStats = async () => new Map([
+    ['t', { type: 'transport', selectedCandidatePairId: 'p', bytesReceived: (bytes += 100) }],
+    ['p', { id: 'p', type: 'candidate-pair', ...pair }],
+  ]);
+  for (let i = 0; i < 300; i += 1) {
+    t.mock.timers.tick(100);
+    if (i >= 8) pair = { availableOutgoingBitrate: 130_000, currentRoundTripTime: i % 50 < 25 ? 0.14 : 0.036 };
+    await media.poll();
+    assert.notEqual(media.videoTx.sender.getParameters().encodings[0].active, false, `at ${i / 10} s`);
+  }
 });
 
 /** Seconds the camera stays off after three seconds at `low`. The estimate grows only while the
